@@ -1,0 +1,17 @@
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+*.o
+*.so
+*.cubin
+*.ptx
+*.exe
+*.out
+.vscode/
+.idea/
+*.safetensors
+*.gguf
+*.bin
+.env

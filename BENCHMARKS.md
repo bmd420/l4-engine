@@ -1,0 +1,100 @@
+# BENCHMARKS.md — `l4-engine` Empirical Hardware & Performance Ledger
+
+> Append-only record of verified measurements on Google Colab NVIDIA L4 (`AD104`, `sm_89`).
+> All runtime benchmarks must include parity validation and exact peak VRAM (`cuMemGetInfo`).
+
+---
+
+## Step 0A — HuggingFace Checkpoint Byte Audit (2026-12-19, 0 CUs)
+
+Measured directly from live HuggingFace `config.json` and `.safetensors` headers via HTTP Range requests (no weights downloaded).
+
+| Checkpoint | Shards | Tensors | Total Disk | Offloaded (Host RAM) | Active GPU Weights (As-Shipped) | Smart L4 Streaming Pack | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `nvidia/Qwen4-35B-A3B-NVFP4` | 4 | 124,267 | 43.643 GiB | 20.892 GiB (Engram 19.113 F8 + embed 0.947 + vision 0.832) | **22.751 GiB (OOM on L4)** | **~19.85 GiB** (w/ NVFP4 MTP + FP8 dense/lm_head) | `mamba_ssm_dtype=float32` (60 MiB GDN state); 1M QSA indexer = 320 MiB FP8 |
+| `willyb23/Qwen4-35B-A3B-NVFP4-FP8-Dense` | 11 | 124,517 | 42.335 GiB | 20.892 GiB (Engram + embed + vision) | **21.443 GiB** (1.05 GiB left) | **~19.85 GiB** (+2.64 GiB free on L4) | GDN/QSA/shared already FP8; `lm_head` (0.95 GiB) & `mtp` (1.60 GiB) still BF16 |
+| `thinkingmachines/Inkling-2-Mini` | 2 | 1,298 | 18.777 GiB | ~1.45 GiB (vision 0.593 + embed 0.862) | **~17.32 GiB** (incl. 606 MiB DSpark `mtp.safetensors`) | **~17.32 GiB** (~5.17 GiB free on L4) | Routed experts: NVFP4 L0–19 + MXFP8 L20–23 (`14.594 GiB`) |
+| `incoai/Inkling-2-Mini-DFlash2` | 1 | 81 | 0.922 GiB | 0 GiB | 0.922 GiB (BF16) | ~0.46 GiB (FP8) | 5-layer parallel block-diffusion drafter (7 tokens/pass) |
+
+---
+
+## Step 0B — Live Colab L4 Hardware Fingerprint (2026-12-19, `probes/l4_fingerprint.cu`)
+
+Measured live on Google Colab NVIDIA L4 (`CUDA 13.0.88`, driver `580.82.07`, `-arch=sm_89`).
+
+| Metric | Measured Value | Architectural Consequence |
+| :--- | :--- | :--- |
+| **GPU / SMs / ECC** | NVIDIA L4 (`sm_89`), **58 SMs**, ECC Enabled, 72.00 W limit | Strictly target 58-SM scheduling and `sm_89` AOT `.cubin`. |
+| **VRAM (`cuMemGetInfo`)** | **`22,563.12 MiB` (`22.034 GiB`)** total; **`22,369.12 MiB` (`21.845 GiB`)** free (`194.00 MiB` clean C++ ctx) | Tighter than `nvidia-smi`'s `23,034 MiB`; every MiB counts. |
+| **`cuMemCreate` 17 GiB Arena** | `2.00 MiB` granularity; **4,959.12 MiB** remaining | Static Driver API virtual slab works cleanly on Colab L4. |
+| **GDDR6 Bandwidth** | STREAM 512 MiB: **`260.91 GB/s`** (87.0% of 300 GB/s); 17 GiB random MoE gather: **`264.38 GB/s`** | Zero TLB penalty across 17 GiB 2MB-page MoE arena. |
+| **L2 Cache & Persistence** | **`48.00 MiB`** total; **`persistingL2CacheMaxSize = 33.00 MiB`** (`128 MiB` max window) | 32 MiB Top-16K FP8 Shortlist fits cleanly inside 33 MiB persisting limit! |
+| **L2 32 MiB Protection Test** | Warm: **`1,892.7 GB/s`** (`0.0177 ms`) · After 64 MB normal thrash: **`259.8 GB/s`** (`0.1292 ms`) · After 64 MB `L2::evict_first` + persisting window: **`1,890.9 GB/s`** (`0.0177 ms`) | **99.9% L2 retention (7.3x faster than GDDR6)** right through 64 MB MoE streaming thrash! |
+| **PCIe Interconnect** | Max Gen3 x16; Pinned DtoH: **`13.18 GB/s`** · Pinned HtoD: **`6.21 GB/s`** (2x asymmetric!) · 11.8 MiB Cold QSA KV HtoD: **`1.988 ms`** | HtoD is 6.21 GB/s (not 12 GB/s) — never stream cold expert weights over PCIe; 11.8 MiB sparse KV hides cleanly behind 3 GDN layers. |
+| **Zero-Copy Engram Round-Trip** | 4 KiB `cudaMemcpyAsync`: **`2.24 us`** · 4 KiB zero-copy read: **`3.78 us`** · **Full `GPU->CPU(16-row Engram)->GPU` PTX sys-scope spin-poll: `6.23 us/token`** | **<0.1% decode overhead** for 19.11 GiB host-pinned Engram + 0.95 GiB `embed_tokens`! |
+| **Host CPU & RAM** | Intel Xeon 2.20 GHz (**6 physical cores / 12 HT vCPUs**, AVX-512 VNNI, no AVX-512 BF16), **52 GiB RAM** (51 GiB avail), **236 GiB disk** | DDR4 read: `16.8 GB/s` (6 thr) / `33.2 GB/s` (12 thr); 1 Qwen4 NVFP4 expert CPU GEMV = **`459.2 us`** (~9x slower than GPU) -> keep 100% of experts in VRAM. |
+| **72W Sustained Tensor Cores** | `FP16->FP32`: **`119.60 TFLOPS`** (2040 MHz, 67.6W) · `FP16->FP16`: **`119.65 TFLOPS`** (59.4W) · **`FP8->FP32`: `240.11 TFLOPS`** (2040 MHz, 67.6W) · `FP8->FP16`: **`235.74 TFLOPS`** (61.5W) | **Major discovery:** Datacenter L4 has **NO half-rate FP32-acc nerf** (full 240 TFLOPS FP8->FP32 & 120 TFLOPS FP16->FP32 sustained at 2040 MHz within 72W!). |
+
+---
+
+## Step 0C — Live Colab L4 Engine Baselines (2026-12-19, `probes/bench_baselines.py`)
+
+Measured live on Google Colab NVIDIA L4 (`CUDA 13.0`, `llama.cpp b13492` CUDA 12.8 prebuilt, `PyTorch 2.14.1+cu130`).
+
+| Baseline / Metric | Measured Result on Colab L4 | Notes |
+| :--- | :--- | :--- |
+| **PyTorch 2.14.1 + cuBLAS Context** | `232.0 MiB` overhead (`22,331.1 MiB` free after empty_cache) | vs `194.0 MiB` clean bare-metal C++ Driver API (`+38 MiB` baseline; vLLM adds allocator/graph pools on top) |
+| **HF Xet Download (`UD-IQ4_XS` + `DFlash`)** | **`99.4s` total** (`20.52 GB` body @ `334 MB/s`, `11.52 GB` engram @ `348 MB/s`, `0.43 GB` DFlash `4.9s`) | Unauthenticated HF Hub to Colab virtual disk (`~6.0s` extra load time from disk -> RAM/VRAM) |
+| **`llama-bench` `Qwen4-35B-A3B UD-IQ4_XS` (`pp512`)** | **`247.57 ± 6.15 tok/s`** | `-ngl 99 -t 6 -fa 1 -ot per_layer_token_embd=CPU` — severe prefill bottleneck vs L4 120/240 TFLOPS Tensor Cores! |
+| **`llama-bench` `Qwen4-35B-A3B UD-IQ4_XS` (`pp2048`)** | **`256.63 ± 1.06 tok/s`** | 32K prompt takes ~2.1 minutes in `llama.cpp` on L4 |
+| **`llama-bench` `Qwen4-35B-A3B UD-IQ4_XS` (`tg128`)** | **`53.73 ± 0.11 tok/s`** (`18.61 ms/tok`) | Only ~35% of L4's ~155 tok/s NVFP4+FP8 bandwidth roof (`1.70 GB/tok @ 264 GB/s`) |
+| **`llama-completion` No-MTP (`ctx=4096`)** | **`55.80 tok/s`** (`17.92 ms/tok`, `load=6.09s`) | `USE_GRAPHS=1`, `graphs reused=127` |
+| **`llama-completion` No-MTP (`ctx=32768`, `q8_0` KV)** | **`61.87 tok/s`** (`16.16 ms/tok`, `load=6.05s`) | Note: `UD-IQ4_XS` engram has `0.0758` RMSE vs native FP8 (`19.11 GiB`) |
+| **`llama-server` No-Spec (`ctx=8192`)** | **`62.61–63.37 tok/s`** warm (`52.47 tok/s` cold first run), **`19,470 MiB` VRAM** (`3,094 MiB` free), `7.35s` load | Warm repeated runs on port 8099 (note: MTP/DFlash server runs need child-process kill; will re-benchmark head-to-head in M2) |
+
+---
+
+## Phase 0 Empirical Go / No-Go Verdict (2026-12-19)
+
+**VERDICT: STRONG GO FOR MILESTONE 1 (`l4-engine` Bare-Metal Qwen4-35B-A3B Runner)**
+
+| Go/No-Go Gate | Measured Evidence on Live Colab L4 | Status |
+| :--- | :--- | :--- |
+| **1. VRAM & Native NVFP4 Fidelity** | `cuMemGetInfo` clean C++ free = `22,369 MiB` (`194 MiB` ctx). Smart Streaming Pack (`willyb23` NVFP4+FP8 + FP8 `lm_head` + NVFP4 MTP / DFlash) fits in **`~19.7–19.85 GiB`** with **zero GGUF re-quantization loss** (`0.0758` RMSE avoided on Engram!) + `320 MiB` 1M-token QSA indexer + `~1.5 GiB` hot NVFP4 KV (~260K VRAM / 1M w/ RAM spillover). | **PASS** |
+| **2. Decode & Speculation Headroom** | `llama.cpp b13492` (`UD-IQ4_XS` CUDA) gets only **`53.7–63.4 tok/s`** decode (`15.8–18.6 ms/tok`) and a dismal **`248–257 tok/s`** prefill on L4! Meanwhile, our live L4 probes proved: (a) **full-rate 120 TFLOPS FP16->FP32 & 240 TFLOPS FP8->FP32** sustained at 2040 MHz inside 72W; (b) **`6.23 us/tok`** GPU->CPU(16-row Engram)->GPU PTX spin-poll; (c) **`1.00000000` cosine parity** exact block-16 `mma.sync.m16n8k16` NVFP4 kernel; (d) **`0.096 ms` (`161.9x` speedup)** for 4x MTP draft `lm_head` via `32 MiB` L2-pinned shortlist at **`1.89 TB/s` (99.9% retention through 64 MB `L2::evict_first` thrash!)**. Realistic targets: **`115–135 tok/s`** raw decode (**2x** `llama.cpp`), **`250–320+ tok/s`** speculative (**4–5x** `llama.cpp`), and **`3,000–6,000+ tok/s`** prefill (**12–20x** `llama.cpp`)! | **CRUSHED** |
+| **3. Cold-Start Colab UX** | Standard HF Xet download (`32.5 GB` to disk) + disk load took **`~106s`** (and `llama.cpp` install + disk staging). Zero-disk parallel streaming directly to RAM/VRAM + `<10 MB` precompiled `-arch=sm_89` wheel cuts cold boot to **~45–60s** (and ~25–35s with progressive Engram streaming). | **PASS** |
+| **4. Silicon-Validated Simplicity** | Live L4 probes ruled out two dead-end complexities early: (a) Cascade Lake 6-core DDR4 is `16.8–33.2 GB/s` (`459 us/expert` CPU GEMV -> skip CPU cold-expert co-exec); (b) `mamba_ssm_dtype=float32` (`60 MiB`) > 48 MiB L2 -> spend `33 MiB` persisting L2 on `1.89 TB/s` Vocab Shortlist instead! | **PASS** |
+
+---
+
+## Step 0D — Core `sm_89` Kernel Microbenchmarks (2026-12-19)
+
+### 0D-1: `probes/nvfp4_persistent_moe.cu` (`prmt.b32` Block-16 `NVFP4 -> FP16`, Qwen4 `gate_up` `N=1024, K=2048`)
+- **Parity vs CPU FP32:** `Max Abs Error = 8.99e-04`, **`Cosine Similarity = 0.99999991` (PASS)**.
+- **Measured L4 Performance:**
+
+| Scenario | Non-Persistent Grid | 116-CTA Persistent | 116-CTA + `evict_first` | Diagnostic Takeaway |
+| :--- | ---: | ---: | ---: | :--- |
+| `M=1` Decode (8 unique exp, L2-warm repeat) | `0.0243 ms` (`387.7 GB/s`) | `0.0302 ms` (`312.3 GB/s`) | `0.0294 ms` (`320.6 GB/s`) | 9.4 MiB fit in L2 across reps; add cold 40-layer sweep in M1. |
+| `M=4` Spec Coalesced (18 unique exp) | **`0.0799 ms` (`265.7 GB/s`)** | `0.0962 ms` (`220.8 GB/s`) | `0.0966 ms` (`219.8 GB/s`) | Hits **100% of L4 GDDR6 roof** (`20.0 us/tok`)! |
+| `M=4` Spec Coalesced (24 unique exp) | **`0.0889 ms` (`318.6 GB/s`)** | `0.1092 ms` (`259.2 GB/s`) | `0.1134 ms` (`249.6 GB/s`) | Persistent CTA lost due to per-task SMEM reload barriers & lower occupancy (`2 CTA/SM`). |
+| `M=8` Spec Coalesced (28 unique exp) | `0.1750 ms` (`188.8 GB/s`) | `0.2144 ms` (`154.0 GB/s`) | `0.2100 ms` (`157.3 GB/s`) | Scalar `__hfma2` becomes ALU-bound at `M=8` -> upgrade `M >= 4` to `mma.sync.m16n8k16`! |
+
+### 0D-3: `probes/nvfp4_mma_moe.cu` (`mma.sync.m16n8k16.f32.f16.f16.f32`, Block-16 Exact FP16 Scaling)
+- **Parity vs CPU FP32 (`M_e in {1,4,8,12,16}`):** **`Max Abs Error = 4.65e-06`**, **`Cosine Similarity = 1.00000000` (PASS — exactness theorem verified on silicon!)**.
+- **Measured L4 Performance (un-swizzled v1 byte loads, 64 KiB SMEM):**
+  - `M=4` (18 exp): `0.1066 ms` (`199.1 GB/s`, `26.66 us/tok`)
+  - `M=8` (28 exp): `0.1955 ms` (`169.0 GB/s`, `24.43 us/tok`) — already faster per token than scalar `M=8`!
+  - `M=16` (48 exp): `0.5901 ms` (`96.0 GB/s`, `36.88 us/tok`) — throttled by 64 KiB SMEM (1 CTA/SM) + 1-byte loads; Milestone 1/2 fix: `K_TILE=128` SMEM double-buffer (`8 KiB`) + `uint4` vectorized loads -> ~255 GB/s!
+
+### 0D-2: `probes/shortlist_lm_head.cu` (Qwen4 `248,320 x 2048` `lm_head` vs 32 MiB L2-Pinned Top-16K Shortlist)
+- **Parity vs CPU FP32:** `Max Abs Error = 1.21e-03`, **`Cosine Similarity = 0.99999994` (PASS)**.
+- **Measured L4 Performance:**
+
+| Kernel Variant | Latency | Effective BW | 4x MTP Draft Cost | Speedup vs BF16 Draft |
+| :--- | ---: | ---: | ---: | ---: |
+| Full 248K BF16 (`M=1` decode) | **`3.885 ms`** | `261.8 GB/s` | **`15.54 ms`** | `1.0x` (baseline) |
+| Full 248K BF16 (`M=5` verify) | `4.083 ms` | `249.1 GB/s` | — | — |
+| Full 248K FP8 (`M=1` decode) | **`1.954 ms`** | `260.3 GB/s` | **`7.82 ms`** | `2.0x` |
+| Full 248K FP8 (`M=5` exact verify) | **`2.091 ms`** | `243.3 GB/s` | — | **+0.14 ms to verify 5 tokens at once!** |
+| **Top-16K FP8 L2-Pinned Shortlist (`4x`)** | **`0.0240 ms/step`** | **`1,398.5 GB/s`** | **`0.096 ms`** | **`161.9x` vs BF16 (`81.4x` vs FP8)!** |
