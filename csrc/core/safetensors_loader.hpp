@@ -2,6 +2,7 @@
 // Zero-PyTorch C++20 safetensors parser and loader for willyb23/Qwen4-35B-A3B-NVFP4-FP8-Dense.
 #pragma once
 
+#include "dflash2_weights.hpp"
 #include "qwen4_weights.hpp"
 
 #include <cstdint>
@@ -38,6 +39,12 @@ void load_qwen4_safetensors(
     Qwen4Weights& weights,
     int max_layers = -1,
     bool skip_engram = false,
+    bool verbose = true);
+
+// Load RadixArk/Qwen4-35B-A3B-Dflash2 model.safetensors into pre-allocated `dflash` slab + host codebooks.
+void load_dflash2_safetensors(
+    const std::string& dflash_dir,
+    DFlash2Weights& dflash,
     bool verbose = true);
 
 } // namespace l4

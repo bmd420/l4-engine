@@ -1,8 +1,9 @@
 // csrc/kernels/gemm_fp8_b128.cuh
-// Bare-metal sm_89 Block-128 FP8 E4M3 Linear: Y[M, N] = X[M, K] @ dequant(W_fp8, scale_inv)^T.
-// Exact match to willyb23/Qwen4-35B-A3B-NVFP4-FP8-Dense (scale_inv [N/128, K/128] F32).
-//   - M <= 4: Vectorized uint4 (16 FP8 bytes/lane = 512 cols/warp/iter) GEMV.
-//   - M > 4:  Tiled mma.sync.m16n8k16 Tensor Core GEMM (each 64x32 W tile shares ONE scalar scale_inv!).
+// Bare-metal sm_89 Block-128 FP8 E4M3 Linear: Y[M, N] = scale_out * (X[M, K] @ dequant(W_fp8, scale_inv)^T).
+//   - M <= 8: Vectorized uint4 (16 FP8 bytes/lane = 512 cols/warp/iter) GEMV (fast decode + spec verify!).
+//   - M > 8 (fp8_tc=true):  Native sm_89 FP8 Tensor Core mma.sync.m16n8k32.f32.e4m3.e4m3.f32 (240 TFLOPS!)
+//                           with dynamic per-(row, K=128) FP8 activation scaling in SMEM (18 KiB total!).
+//   - M > 8 (fp8_tc=false): Tiled BF16 mma.sync.m16n8k16 dequant-to-SMEM fallback (exact A/B parity).
 #pragma once
 
 #include "../core/cuda_utils.cuh"
@@ -12,14 +13,14 @@ namespace l4 {
 
 namespace detail {
 
-// Fast decode GEMV for M in 1..4. Assumes K % 128 == 0 (true for all Qwen4 FP8 projections).
+// Fast decode / speculative-verify GEMV for M in 1..8. Assumes K % 128 == 0.
 template <int MAX_M>
 __global__ void fp8_b128_gemv_kernel(
     const __nv_bfloat16* __restrict__ X,     // [M, K]
     const uint8_t* __restrict__ W,           // [N, K] F8_E4M3
     const float* __restrict__ scale_inv,     // [N/128, K/128]
     __nv_bfloat16* __restrict__ Y,           // [M, N]
-    int M, int N, int K)
+    int M, int N, int K, float scale_out)
 {
     constexpr int WARPS = 8;
     const int warp_id = threadIdx.x >> 5;
@@ -36,13 +37,12 @@ __global__ void fp8_b128_gemv_kernel(
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
 
-    const int k_vec16 = K >> 4; // 16 FP8 bytes = 1 uint4; 8 lanes = 128 elements = 1 scale block!
+    const int k_vec16 = K >> 4; // 16 FP8 bytes = 1 uint4; 8 lanes = 128 elems = 1 scale block!
     for (int k16 = lane_id; k16 < k_vec16; k16 += 32) {
         const float sc = s_row[k16 >> 3];
         const uint4 wq = w_v16[k16];
         const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
 
-        // Unpack 16 FP8 bytes -> 8 float2 registers via native sm_89 cvt.f16x2.e4m3x2
         float2 wf[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -79,19 +79,302 @@ __global__ void fp8_b128_gemv_kernel(
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
         if (lane_id == 0) {
-            Y[(size_t)m * N + row] = __float2bfloat16(v);
+            Y[(size_t)m * N + row] = __float2bfloat16(v * scale_out);
         }
     }
 }
 
-// Tiled sm_89 Tensor Core Block-128 FP8 GEMM for prefill (M > 4).
-// BM=64, BN=64, BK=32 -> entire 64x32 W tile falls inside ONE 128x128 FP8 scale block!
+// Cooperative 1-row-per-CTA FP8 Block-128 GEMV for narrow-N, wide-K (e.g. mHC down [256x8192]).
+// Launches N CTAs (256 CTAs vs 32 CTAs on L4!) with 4 warps collaborating across K.
+template <int MAX_M>
+__global__ void fp8_b128_gemv_coop_row_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ scale_inv,
+    __nv_bfloat16* __restrict__ Y,
+    int M, int N, int K, float scale_out)
+{
+    constexpr int WARPS = 4;
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+
+    __shared__ float s_red[WARPS][MAX_M];
+
+    const int n_blk = row >> 7;
+    const int k_blks = K >> 7;
+    const float* s_row = scale_inv + (size_t)n_blk * k_blks;
+    const uint4* w_v16 = reinterpret_cast<const uint4*>(W + (size_t)row * K);
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    const int k_vec16 = K >> 4;
+    for (int k16 = threadIdx.x; k16 < k_vec16; k16 += blockDim.x) {
+        const float sc = s_row[k16 >> 3];
+        const uint4 wq = w_v16[k16];
+        const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
+
+        float2 wf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = __half22float2(fp8x2_e4m3_to_half2(w2[j]));
+
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m >= M) break;
+            const uint4* x_ptr = reinterpret_cast<const uint4*>(X + (size_t)m * K + (k16 << 4));
+            uint4 x0 = x_ptr[0];
+            uint4 x1 = x_ptr[1];
+            const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+            const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+            float blk_dot = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __bfloat1622float2(xp0[j]);
+                blk_dot += wf[j].x * xf.x + wf[j].y * xf.y;
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __bfloat1622float2(xp1[j]);
+                blk_dot += wf[j + 4].x * xf.x + wf[j + 4].y * xf.y;
+            }
+            acc[m] += blk_dot * sc;
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m >= M) break;
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane_id == 0) s_red[warp_id][m] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < M) {
+        int m = threadIdx.x;
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < WARPS; ++w) sum += s_red[w][m];
+        Y[(size_t)m * N + row] = __float2bfloat16(sum * scale_out);
+    }
+}
+
+// Half-warp-per-row FP8 Block-128 GEMV for exact K=256 (e.g. mHC up [8192x256])!
+// 16 lanes x 16 FP8 bytes = 256 -> ZERO idle lanes (vs 50% dead lanes in full-warp GEMV!)
+template <int MAX_M>
+__global__ void fp8_b128_gemv_k256_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ scale_inv,
+    __nv_bfloat16* __restrict__ Y,
+    int M, int N, float scale_out)
+{
+    constexpr int ROWS_PER_CTA = 16;
+    const int sub_row = threadIdx.x >> 4; // 0..15
+    const int lane16 = threadIdx.x & 15;  // 0..15 -> 16 FP8 bytes/lane = 256 total!
+    const int row = blockIdx.x * ROWS_PER_CTA + sub_row;
+    if (row >= N) return;
+
+    const float sc = scale_inv[(size_t)(row >> 7) * 2 + (lane16 >> 3)];
+    const uint4 wq = reinterpret_cast<const uint4*>(W + (size_t)row * 256)[lane16];
+    const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
+
+    float2 wf[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) wf[j] = __half22float2(fp8x2_e4m3_to_half2(w2[j]));
+
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m >= M) break;
+        const uint4* x_ptr = reinterpret_cast<const uint4*>(X + (size_t)m * 256 + (lane16 << 4));
+        uint4 x0 = x_ptr[0];
+        uint4 x1 = x_ptr[1];
+        const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+        const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(xp0[j]);
+            dot += wf[j].x * xf.x + wf[j].y * xf.y;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(xp1[j]);
+            dot += wf[j + 4].x * xf.x + wf[j + 4].y * xf.y;
+        }
+        dot *= sc;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off, 16);
+        if (lane16 == 0) Y[(size_t)m * N + row] = __float2bfloat16(dot * scale_out);
+    }
+}
+
+// Native sm_89 FP8 Tensor Core GEMM (240 TFLOPS FP8->FP32!):
+//   BM=64, BN=64, BK=128 (matches 128x128 FP8 block scale EXACTLY -> 4x K=32 MMA steps/block!)
+//   4 warps (128 threads), each warp computes 32x32 (2 M-tiles x 4 N-tiles of m16n8k32).
+//   SMEM: As[64, 144] u8 (9 KiB) + Bs[64, 144] u8 (9 KiB) + sx[64] f32 = 18.25 KiB -> 4+ CTAs/SM!
+__global__ void fp8_b128_mma_e4m3_gemm_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ scale_inv,
+    __nv_bfloat16* __restrict__ Y,
+    int M, int N, int K, float scale_out)
+{
+    constexpr int BM = 64, BN = 64, BK = 128;
+    constexpr int STRIDE = BK + 16; // 144B: 16B aligned & avoids bank conflicts!
+    __shared__ alignas(16) uint8_t As[BM * STRIDE];
+    __shared__ alignas(16) uint8_t Bs[BN * STRIDE];
+    __shared__ float sx[BM];
+
+    const int cta_m = blockIdx.y * BM;
+    const int cta_n = blockIdx.x * BN;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int warp_m = (warp_id >> 1) * 32;
+    const int warp_n = (warp_id & 1) * 32;
+    const int group_id = lane_id >> 2;
+    const int tid = lane_id & 3;
+    const int k_blks = K >> 7;
+    const int n_blk = cta_n >> 7;
+
+    float d[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            d[i][j][0] = d[i][j][1] = d[i][j][2] = d[i][j][3] = 0.0f;
+
+    for (int kb = 0; kb < k_blks; ++kb) {
+        const int k0 = kb << 7;
+        const float w_scale = scale_inv[(size_t)n_blk * k_blks + kb];
+
+        // 1. Cooperative load X [64, 128] BF16 -> per-row dynamic FP8 E4M3 quantization in SMEM!
+        //    4 warps -> each warp quantizes 16 rows (1 row per iter x 16 iters; 32 lanes x 4 elems = 128!)
+        for (int r = warp_id; r < BM; r += 4) {
+            int gm = cta_m + r;
+            float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (gm < M) {
+                const uint2 v = *reinterpret_cast<const uint2*>(X + (size_t)gm * K + k0 + lane_id * 4);
+                const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&v);
+                float2 f0 = __bfloat1622float2(bp[0]);
+                float2 f1 = __bfloat1622float2(bp[1]);
+                vals[0] = f0.x; vals[1] = f0.y; vals[2] = f1.x; vals[3] = f1.y;
+            }
+            float amax = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])),
+                               fmaxf(fabsf(vals[2]), fabsf(vals[3])));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            }
+            float sc = (amax > 0.0f) ? (amax * (1.0f / 448.0f)) : 1.0f;
+            float inv_sc = 1.0f / sc;
+            if (lane_id == 0) sx[r] = sc;
+            uint32_t packed =
+                ((uint32_t)f32_to_fp8_e4m3_dev(vals[0] * inv_sc)) |
+                ((uint32_t)f32_to_fp8_e4m3_dev(vals[1] * inv_sc) << 8) |
+                ((uint32_t)f32_to_fp8_e4m3_dev(vals[2] * inv_sc) << 16) |
+                ((uint32_t)f32_to_fp8_e4m3_dev(vals[3] * inv_sc) << 24);
+            *reinterpret_cast<uint32_t*>(As + r * STRIDE + lane_id * 4) = packed;
+        }
+
+        // 2. Vectorized uint4 (16B) load W [64, 128] FP8 -> SMEM (128 threads x 4 uint4 = 512 uint4 = 8 KiB)
+        for (int idx = threadIdx.x; idx < BN * (BK / 16); idx += 128) {
+            int r = idx >> 3;          // / 8
+            int c16 = (idx & 7) << 4;  // * 16
+            int gn = cta_n + r;
+            uint4 wq = {0, 0, 0, 0};
+            if (gn < N) {
+                wq = *reinterpret_cast<const uint4*>(W + (size_t)gn * K + k0 + c16);
+            }
+            *reinterpret_cast<uint4*>(Bs + r * STRIDE + c16) = wq;
+        }
+        __syncthreads();
+
+        // 3. Accumulate 4x K=32 FP8 Tensor Core steps in local block accumulator
+        float b_acc[2][4][4];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                b_acc[i][j][0] = b_acc[i][j][1] = b_acc[i][j][2] = b_acc[i][j][3] = 0.0f;
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_off = ks * 32;
+            uint32_t a_frag[2][4];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                int r0 = warp_m + mi * 16 + group_id;
+                int r1 = r0 + 8;
+                a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(As + r0 * STRIDE + k_off + tid * 4);
+                a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(As + r1 * STRIDE + k_off + tid * 4);
+                a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(As + r0 * STRIDE + k_off + tid * 4 + 16);
+                a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(As + r1 * STRIDE + k_off + tid * 4 + 16);
+            }
+            #pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                int nr = warp_n + nj * 8 + group_id;
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(Bs + nr * STRIDE + k_off + tid * 4);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(Bs + nr * STRIDE + k_off + tid * 4 + 16);
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(b_acc[mi][nj][0]), "+f"(b_acc[mi][nj][1]),
+                          "+f"(b_acc[mi][nj][2]), "+f"(b_acc[mi][nj][3])
+                        : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]), "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                          "r"(b0), "r"(b1));
+                }
+            }
+        }
+
+        // 4. Fuse per-row activation scale * block-128 weight scale into outer FP32 accumulators
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            float sc0 = sx[warp_m + mi * 16 + group_id] * w_scale;
+            float sc1 = sx[warp_m + mi * 16 + group_id + 8] * w_scale;
+            #pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                d[mi][nj][0] += b_acc[mi][nj][0] * sc0;
+                d[mi][nj][1] += b_acc[mi][nj][1] * sc0;
+                d[mi][nj][2] += b_acc[mi][nj][2] * sc1;
+                d[mi][nj][3] += b_acc[mi][nj][3] * sc1;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int r0 = cta_m + warp_m + mi * 16 + group_id;
+        int r1 = r0 + 8;
+        #pragma unroll
+        for (int nj = 0; nj < 4; ++nj) {
+            int c0 = cta_n + warp_n + nj * 8 + tid * 2;
+            int c1 = c0 + 1;
+            if (r0 < M) {
+                if (c0 < N) Y[(size_t)r0 * N + c0] = __float2bfloat16(d[mi][nj][0] * scale_out);
+                if (c1 < N) Y[(size_t)r0 * N + c1] = __float2bfloat16(d[mi][nj][1] * scale_out);
+            }
+            if (r1 < M) {
+                if (c0 < N) Y[(size_t)r1 * N + c0] = __float2bfloat16(d[mi][nj][2] * scale_out);
+                if (c1 < N) Y[(size_t)r1 * N + c1] = __float2bfloat16(d[mi][nj][3] * scale_out);
+            }
+        }
+    }
+}
+
+// BF16-dequant fallback Tensor Core GEMM (m16n8k16) for A/B parity comparisons
 __global__ void fp8_b128_mma_gemm_kernel(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W,
     const float* __restrict__ scale_inv,
     __nv_bfloat16* __restrict__ Y,
-    int M, int N, int K)
+    int M, int N, int K, float scale_out)
 {
     constexpr int BM = 64, BN = 64, BK = 32;
     constexpr int STRIDE = BK + 8;
@@ -121,7 +404,6 @@ __global__ void fp8_b128_mma_gemm_kernel(
     for (int k0 = 0; k0 < K; k0 += BK) {
         const float tile_scale = scale_inv[(size_t)n_blk * k_blks + (k0 >> 7)];
 
-        // Load X tile [64, 32] BF16
         for (int idx = threadIdx.x; idx < BM * (BK / 2); idx += 128) {
             int r = idx / (BK / 2);
             int c2 = (idx % (BK / 2)) * 2;
@@ -132,7 +414,6 @@ __global__ void fp8_b128_mma_gemm_kernel(
             }
             *reinterpret_cast<__nv_bfloat162*>(As + r * STRIDE + c2) = val;
         }
-        // Load W tile [64, 32] FP8 -> dequant with ONE tile_scale -> BF16 SMEM
         for (int idx = threadIdx.x; idx < BN * (BK / 2); idx += 128) {
             int r = idx / (BK / 2);
             int c2 = (idx % (BK / 2)) * 2;
@@ -188,12 +469,12 @@ __global__ void fp8_b128_mma_gemm_kernel(
             int c0 = cta_n + warp_n + nj * 8 + tid * 2;
             int c1 = c0 + 1;
             if (r0 < M) {
-                if (c0 < N) Y[(size_t)r0 * N + c0] = __float2bfloat16(d[mi][nj][0]);
-                if (c1 < N) Y[(size_t)r0 * N + c1] = __float2bfloat16(d[mi][nj][1]);
+                if (c0 < N) Y[(size_t)r0 * N + c0] = __float2bfloat16(d[mi][nj][0] * scale_out);
+                if (c1 < N) Y[(size_t)r0 * N + c1] = __float2bfloat16(d[mi][nj][1] * scale_out);
             }
             if (r1 < M) {
-                if (c0 < N) Y[(size_t)r1 * N + c0] = __float2bfloat16(d[mi][nj][2]);
-                if (c1 < N) Y[(size_t)r1 * N + c1] = __float2bfloat16(d[mi][nj][3]);
+                if (c0 < N) Y[(size_t)r1 * N + c0] = __float2bfloat16(d[mi][nj][2] * scale_out);
+                if (c1 < N) Y[(size_t)r1 * N + c1] = __float2bfloat16(d[mi][nj][3] * scale_out);
             }
         }
     }
@@ -206,21 +487,42 @@ inline void launch_gemm_fp8_b128(
     const FP8Block128Weight& W,
     __nv_bfloat16* Y,
     int M,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float scale_out = 1.0f,
+    bool use_fp8_tc = true)
 {
-    if (M <= 4) {
-        int blocks = (W.N + 7) / 8;
-        if (M == 1) {
-            detail::fp8_b128_gemv_kernel<1><<<blocks, 256, 0, stream>>>(
-                X, W.w, W.scale_inv, Y, M, W.N, W.K);
+    if (M <= 8) {
+        if (W.K == 256) {
+            int blocks = (W.N + 15) / 16;
+            if (M == 1) detail::fp8_b128_gemv_k256_kernel<1><<<blocks, 256, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, scale_out);
+            else if (M <= 4) detail::fp8_b128_gemv_k256_kernel<4><<<blocks, 256, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, scale_out);
+            else detail::fp8_b128_gemv_k256_kernel<8><<<blocks, 256, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, scale_out);
+        } else if (W.N <= 512 && W.K >= 2048) {
+            if (M == 1) detail::fp8_b128_gemv_coop_row_kernel<1><<<W.N, 128, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+            else if (M <= 4) detail::fp8_b128_gemv_coop_row_kernel<4><<<W.N, 128, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+            else detail::fp8_b128_gemv_coop_row_kernel<8><<<W.N, 128, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
         } else {
-            detail::fp8_b128_gemv_kernel<4><<<blocks, 256, 0, stream>>>(
-                X, W.w, W.scale_inv, Y, M, W.N, W.K);
+            int blocks = (W.N + 7) / 8;
+            if (M == 1) {
+                detail::fp8_b128_gemv_kernel<1><<<blocks, 256, 0, stream>>>(
+                    X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+            } else if (M <= 4) {
+                detail::fp8_b128_gemv_kernel<4><<<blocks, 256, 0, stream>>>(
+                    X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+            } else {
+                detail::fp8_b128_gemv_kernel<8><<<blocks, 256, 0, stream>>>(
+                    X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+            }
         }
     } else {
         dim3 grid((W.N + 63) / 64, (M + 63) / 64);
-        detail::fp8_b128_mma_gemm_kernel<<<grid, 128, 0, stream>>>(
-            X, W.w, W.scale_inv, Y, M, W.N, W.K);
+        if (use_fp8_tc && (W.K % 128 == 0)) {
+            detail::fp8_b128_mma_e4m3_gemm_kernel<<<grid, 128, 0, stream>>>(
+                X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+        } else {
+            detail::fp8_b128_mma_gemm_kernel<<<grid, 128, 0, stream>>>(
+                X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+        }
     }
     CHECK_CUDA(cudaGetLastError());
 }

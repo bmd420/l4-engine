@@ -34,6 +34,7 @@ add_executable(shortlist_lm_head probes/shortlist_lm_head.cu)
 # Core zero-PyTorch runtime library
 add_library(l4_core STATIC
     csrc/core/safetensors_loader.cpp
+    csrc/core/dflash2_loader.cpp
     csrc/host/host_tables.cpp
     csrc/runtime/qwen4_runner.cu
 )

@@ -18,6 +18,7 @@ __global__ void apply_partial_rope_bf16_kernel(
     int head_dim,
     int rotary_dim,
     int pos_offset,
+    const int32_t* __restrict__ d_pos_ptr, // if non-null, overrides pos_offset (CUDA Graph safe!)
     int pos_step,
     double rope_theta)
 {
@@ -28,7 +29,8 @@ __global__ void apply_partial_rope_bf16_kernel(
     const int i = threadIdx.x;
     if (i >= half_rot || m >= M) return;
 
-    const double pos = (double)(pos_offset + m * pos_step);
+    const int base_pos = d_pos_ptr ? *d_pos_ptr : pos_offset;
+    const double pos = (double)(base_pos + m * pos_step);
     const double inv_freq = 1.0 / pow(rope_theta, (double)(2 * i) / (double)rotary_dim);
     const double angle = pos * inv_freq;
     // Match modeling_qwen4_moe.py: cos/sin cast to bf16 before apply_rotary_pos_emb
@@ -54,12 +56,13 @@ inline void launch_partial_rope(
     int pos_offset,
     float rope_theta,
     cudaStream_t stream,
-    int pos_step = 1)
+    int pos_step = 1,
+    const int32_t* d_pos_ptr = nullptr)
 {
     int blocks = M * num_heads;
-    int threads = rotary_dim >> 1; // 32 threads for rotary_dim=64
+    int threads = rotary_dim >> 1; // 32 threads for rotary_dim=64, 64 for rotary_dim=128
     detail::apply_partial_rope_bf16_kernel<<<blocks, threads, 0, stream>>>(
-        x, M, num_heads, head_dim, rotary_dim, pos_offset, pos_step, (double)rope_theta);
+        x, M, num_heads, head_dim, rotary_dim, pos_offset, d_pos_ptr, pos_step, (double)rope_theta);
     CHECK_CUDA(cudaGetLastError());
 }
 

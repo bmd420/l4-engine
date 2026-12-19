@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../core/cuda_utils.cuh"
+#include "../core/dflash2_weights.hpp"
 #include "../core/model_config.hpp"
 #include "../core/qwen4_weights.hpp"
 #include "../core/vram_slab.cuh"
@@ -20,9 +21,20 @@ struct RunnerOptions {
     int max_seq_len = 8192;
     int max_prefill_chunk = 256;
     bool fp8_lm_head = true;
-    int max_layers = -1;     // -1 = all 40 layers
+    bool fp8_mhc = true;           // On-the-fly FP8 mHC (81 matrices: 648 -> 324 MiB, -1.24 ms/tok!)
+    bool fp8_tc_prefill = true;    // Native sm_89 mma.sync.m16n8k32.f32.e4m3.e4m3.f32 prefill
+    bool nvfp4_kv = false;         // Native NVFP4 block-16 QSA KV cache (3.56x smaller KV!)
+    bool use_cuda_graph = true;    // Capture entire 40-layer M=1 decode pass into 1 cudaGraphLaunch!
+    int max_layers = -1;           // -1 = all 40 layers
     bool skip_engram = false;
     bool verbose = true;
+
+    // Optional DFlash2 block-diffusion speculative decoding
+    std::string dflash2_dir;
+    bool dflash2_fp8 = true;       // Quantize DFlash2 dense backbone to FP8 (255 MiB vs 510 MiB!)
+    bool dflash2_shortlist = true; // Use 32 MiB L2-pinned Top-16K FP8 shortlist for draft lm_head
+    int dflash2_shortlist_size = 16384;
+    bool dflash2_tap_hc_mean = false; // false = attn_in_next [20,24,28,32,36]; true = mean(4 HC) post [19,23,27,31,35]
 };
 
 struct StepTiming {
@@ -32,6 +44,13 @@ struct StepTiming {
     int decode_tokens = 0;
     size_t vram_used_mib = 0;
     size_t vram_free_mib = 0;
+
+    // Speculative decoding telemetry (populated when dflash2_dir is active)
+    int spec_steps = 0;
+    int spec_accepted_total = 0;
+    double spec_draft_ms = 0.0;
+    double spec_verify_ms = 0.0;
+    double spec_commit_ms = 0.0;
 };
 
 class Qwen4Runner {
@@ -42,17 +61,10 @@ public:
     Qwen4Runner(const Qwen4Runner&) = delete;
     Qwen4Runner& operator=(const Qwen4Runner&) = delete;
 
-    // Allocate single static cuMemMap VRAM slab and load weights from safetensors directory.
     void load(const std::string& model_dir, const RunnerOptions& opts = {});
     void release();
-
-    // Reset all sequence state (GDN recurrent/conv, PLE conv, QSA KV/indexer, host n-gram ring).
     void reset();
 
-    // Run forward pass for `tokens[0..num_tokens-1]` (handles arbitrary length by chunking).
-    // Computes logits for the final token into internal `d_logits_` and returns argmax token ID.
-    // Optional `dump_layer`: if >= 0 (0..39 = after decoder layer L [M, 8192], 40 = after final mixer [M, 2048]),
-    // writes FP32 hidden state of the last chunk to `dump_out`.
     int32_t forward_tokens(
         const int64_t* tokens,
         int num_tokens,
@@ -60,10 +72,8 @@ public:
         int dump_layer = -1,
         std::vector<float>* dump_out = nullptr);
 
-    // Copy latest FP32 logits [vocab_size] to host
     void copy_logits(std::vector<float>& out_logits) const;
 
-    // Greedy generation loop: prefill prompt_ids, then generate up to max_new_tokens.
     std::vector<int64_t> generate_greedy(
         const std::vector<int64_t>& prompt_ids,
         int max_new_tokens,
@@ -75,6 +85,7 @@ public:
     int current_pos() const { return pos_; }
     const Qwen4Config& config() const { return cfg_; }
     const StaticVramSlab& slab() const { return slab_; }
+    bool has_dflash2() const { return dflash2_enabled_; }
 
 private:
     void forward_chunk(
@@ -82,70 +93,137 @@ private:
         int M,
         bool compute_logits,
         int dump_layer,
-        std::vector<float>* dump_out);
+        std::vector<float>* dump_out,
+        const int32_t* d_pos_ptr = nullptr,
+        bool verify_readonly = false,
+        bool capture_aux = false,
+        bool logits_all_rows = false);
+
+    void build_and_launch_decode_graph(int64_t token_id);
+    std::vector<int64_t> generate_greedy_dflash2(
+        const std::vector<int64_t>& prompt_ids,
+        int max_new_tokens,
+        StepTiming* timing,
+        bool stop_on_eos);
 
     Qwen4Config cfg_;
+    DFlash2Config df_cfg_;
     RunnerOptions opts_;
     int active_layers_ = 40;
     int pos_ = 0;
+    bool d_pos_dirty_ = true;
+    bool dflash2_enabled_ = false;
 
     StaticVramSlab slab_;
     Qwen4Weights weights_;
+    DFlash2Weights dflash2_;
     HostTableEngine host_tables_;
     cudaStream_t stream_ = nullptr;
 
+    // CUDA Graph for M=1 decode
+    cudaGraph_t decode_graph_ = nullptr;
+    cudaGraphExec_t decode_graph_exec_ = nullptr;
+    int32_t* d_pos_ = nullptr;
+
     // Persistent sequence state buffers (all inside StaticVramSlab!)
-    // Indexed by linear_idx (0..29) and full_idx (0..9)
-    std::vector<float*> gdn_recurrent_states_;       // 30 x [32, 128, 128] FP32 (60 MiB)
-    std::vector<__nv_bfloat16*> gdn_conv_states_;    // 30 x [3, 8192] BF16 (1.41 MiB)
-    __nv_bfloat16* ple_conv_state_ = nullptr;        // [9, 8192] BF16 (0.14 MiB)
-    std::vector<__nv_bfloat16*> qsa_k_caches_;       // 10 x [max_seq, 2, 256] BF16
-    std::vector<__nv_bfloat16*> qsa_v_caches_;       // 10 x [max_seq, 2, 256] BF16
-    std::vector<__nv_bfloat16*> qsa_idx_k_caches_;   // 10 x [max_seq/4, 128] BF16
-    std::vector<__nv_bfloat16*> qsa_idx_k_tails_;    // 10 x [4, 128] BF16
+    std::vector<float*> gdn_recurrent_states_;
+    std::vector<__nv_bfloat16*> gdn_conv_states_;
+    __nv_bfloat16* ple_conv_state_ = nullptr;
+    std::vector<void*> qsa_k_caches_;
+    std::vector<uint8_t*> qsa_k_scales_;
+    std::vector<void*> qsa_v_caches_;
+    std::vector<uint8_t*> qsa_v_scales_;
+    std::vector<__nv_bfloat16*> qsa_idx_k_caches_;
+    std::vector<__nv_bfloat16*> qsa_idx_k_tails_;
+    std::vector<__nv_bfloat16*> df_k_rings_;
+    std::vector<__nv_bfloat16*> df_v_rings_;
     size_t state_region_offset_ = 0;
     size_t state_region_bytes_ = 0;
 
-    // Static activation scratchpad (aliased cleanly across blocks!)
-    __nv_bfloat16* s_embed_ = nullptr;        // [MAX_C, 2048]
-    __nv_bfloat16* s_ple_emb_ = nullptr;      // [MAX_C, 2048]
-    __nv_bfloat16* s_hyper_ = nullptr;        // [MAX_C, 8192]
-    __nv_bfloat16* s_mixed_ = nullptr;        // [MAX_C, 2048]
-    __nv_bfloat16* s_block_out_ = nullptr;    // [MAX_C, 2048]
-    float*         s_inject_w_ = nullptr;     // [MAX_C, 4]
-
-    // Four general [MAX_C, 8192] BF16 scratch banks (reused cleanly by mHC, PLE, GDN, QSA)
+    // Static activation scratchpad
+    __nv_bfloat16* s_embed_ = nullptr;
+    __nv_bfloat16* s_ple_emb_ = nullptr;
+    __nv_bfloat16* s_hyper_ = nullptr;
+    __nv_bfloat16* s_mixed_ = nullptr;
+    __nv_bfloat16* s_block_out_ = nullptr;
+    float*         s_inject_w_ = nullptr;
     __nv_bfloat16* s_bank0_ = nullptr;
     __nv_bfloat16* s_bank1_ = nullptr;
     __nv_bfloat16* s_bank2_ = nullptr;
     __nv_bfloat16* s_bank3_ = nullptr;
+    __nv_bfloat16* s_qsa_k_tmp_ = nullptr;
+    __nv_bfloat16* s_qsa_v_tmp_ = nullptr;
+    float*         s_qsa_part_m_ = nullptr;
+    float*         s_qsa_part_l_ = nullptr;
+    float*         s_qsa_part_o_ = nullptr;
 
-    // Small FP32 scratch banks (GDN a/b, QSA indexer scores, MoE router/tasks)
-    float*         s_gdn_a_ = nullptr;        // [MAX_C, 32]
-    float*         s_gdn_b_ = nullptr;        // [MAX_C, 32]
-    float*         s_idx_scores_ = nullptr;   // [MAX_C, max_seq/4]
-    int32_t*       s_sel_groups_ = nullptr;   // [MAX_C, 512]
+    float*         s_gdn_a_ = nullptr;
+    float*         s_gdn_b_ = nullptr;
+    float*         s_idx_scores_ = nullptr;
+    int32_t*       s_sel_groups_ = nullptr;
 
     // MoE scratchpad
-    float*         s_router_logits_ = nullptr; // [MAX_C, 256]
-    int32_t*       s_topk_ids_ = nullptr;      // [MAX_C, 8]
-    float*         s_topk_weights_ = nullptr;  // [MAX_C, 8]
-    float*         s_shared_gate_ = nullptr;   // [MAX_C]
-    __nv_bfloat16* s_pair_gu_ = nullptr;       // [MAX_C * 8, 1024]
-    __nv_bfloat16* s_pair_inter_ = nullptr;    // [MAX_C * 8, 512]
-    __nv_bfloat16* s_pair_down_ = nullptr;     // [MAX_C * 8, 2048]
-    MoEExpertTask* s_moe_tasks_ = nullptr;     // [MAX_C * 8]
-    int32_t*       s_sorted_toks_ = nullptr;   // [MAX_C * 8]
-    int32_t*       s_sorted_pairs_ = nullptr;  // [MAX_C * 8]
-    float*         s_sorted_wts_ = nullptr;    // [MAX_C * 8]
-    int32_t*       s_num_tasks_ = nullptr;     // [1]
+    float*         s_router_logits_ = nullptr;
+    int32_t*       s_topk_ids_ = nullptr;
+    float*         s_topk_weights_ = nullptr;
+    float*         s_shared_gate_ = nullptr;
+    __nv_bfloat16* s_pair_gu_ = nullptr;
+    __nv_bfloat16* s_pair_inter_ = nullptr;
+    __nv_bfloat16* s_pair_down_ = nullptr;
+    MoEExpertTask* s_moe_tasks_ = nullptr;
+    int32_t*       s_sorted_toks_ = nullptr;
+    int32_t*       s_sorted_pairs_ = nullptr;
+    float*         s_sorted_wts_ = nullptr;
+    int32_t*       s_num_tasks_ = nullptr;
 
-    // Logits & argmax
-    float*         s_logits_ = nullptr;        // [vocab_size]
-    float*         s_argmax_vals_ = nullptr;   // [116]
-    int32_t*       s_argmax_ids_ = nullptr;    // [116]
-    int32_t*       s_argmax_out_ = nullptr;    // [1]
-    int32_t*       h_argmax_pinned_ = nullptr; // [1] pinned host scalar
+    // Logits & argmax (sized for 8 rows when DFlash2 active, else 1 row)
+    int            logits_rows_ = 1;
+    float*         s_logits_ = nullptr;
+    float*         s_argmax_vals_ = nullptr;
+    int32_t*       s_argmax_ids_ = nullptr;
+    int32_t*       s_argmax_out_ = nullptr;
+    int32_t*       h_argmax_pinned_ = nullptr;
+
+    // DFlash2 scratch, aux taps, shortlist, and exact rollback buffers
+    __nv_bfloat16* s_aux_hidden_ = nullptr;     // [max_prefill_chunk, 10240]
+    __nv_bfloat16* s_ver_gdn_pre_ = nullptr;    // [30, 8, 8192]
+    __nv_bfloat16* s_ver_gdn_post_ = nullptr;   // [30, 8, 8192]
+    float*         s_ver_gdn_a_ = nullptr;      // [30, 8, 32]
+    float*         s_ver_gdn_b_ = nullptr;      // [30, 8, 32]
+    __nv_bfloat16* s_ver_ple_gn_ = nullptr;     // [8, 8192]
+    __nv_bfloat16* s_ver_idx_raw_ = nullptr;    // [10, 8, 128]
+    __nv_bfloat16* s_final_mixed_8_ = nullptr;  // [8, 2048]
+    __nv_bfloat16* s_df_embed_ = nullptr;       // [8, 2048]
+    __nv_bfloat16* s_df_x_ = nullptr;           // [8, 2048]
+    __nv_bfloat16* s_df_xc_ = nullptr;          // [8, 2048]
+    __nv_bfloat16* s_df_coeff_ = nullptr;       // [8, 512]
+    __nv_bfloat16* s_df_q_ = nullptr;           // [8, 2048]
+    __nv_bfloat16* s_df_k_ = nullptr;           // [max_prefill_chunk, 256]
+    __nv_bfloat16* s_df_v_ = nullptr;           // [max_prefill_chunk, 256]
+    __nv_bfloat16* s_df_g_ = nullptr;           // [8, 6144]
+    __nv_bfloat16* s_df_u_ = nullptr;           // [8, 6144]
+    __nv_bfloat16* s_df_pred_h_ = nullptr;      // [7, 2048]
+    float*         s_df_sel_h_ = nullptr;       // [7, 256]
+    int32_t*       s_df_cand_ids_ = nullptr;    // [7, 16]
+    float*         s_df_cand_vals_ = nullptr;   // [7, 16]
+    int32_t*       s_df_tk_ids_ = nullptr;      // [7, 32 * 16]
+    float*         s_df_tk_vals_ = nullptr;     // [7, 32 * 16]
+    int32_t*       h_df_cand_ids_ = nullptr;
+    float*         h_df_cand_vals_ = nullptr;
+    float*         h_df_sel_h_ = nullptr;
+    uint8_t*       d_shortlist_w_ = nullptr;    // [shortlist_size, 2048] (32 MiB L2-pinned!)
+    float*         d_shortlist_s_ = nullptr;    // [shortlist_size]
+    int32_t*       d_shortlist_map_ = nullptr;  // [shortlist_size]
+    bool           shortlist_pinned_ = false;
+
+    // Device pointer tables for single-launch batched speculative commit
+    __nv_bfloat16** d_gdn_conv_ptrs_ = nullptr;
+    float**         d_gdn_state_ptrs_ = nullptr;
+    const float**   d_gdn_A_ptrs_ = nullptr;
+    const float**   d_gdn_dt_ptrs_ = nullptr;
+    const __nv_bfloat16** d_qsa_knorm_ptrs_ = nullptr;
+    __nv_bfloat16** d_qsa_tail_ptrs_ = nullptr;
+    __nv_bfloat16** d_qsa_cache_ptrs_ = nullptr;
 };
 
 } // namespace l4

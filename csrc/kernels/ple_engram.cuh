@@ -57,7 +57,8 @@ __global__ void ple_dilated_conv1d_add_kernel(
     const __nv_bfloat16* __restrict__ gated_normed,   // [M, C]
     const __nv_bfloat16* __restrict__ conv_w,         // [C, 4]
     __nv_bfloat16* __restrict__ conv_state,           // [9, C]
-    int M, int C)
+    __nv_bfloat16* __restrict__ save_gated_normed,    // optional [M, C] for spec commit
+    int M, int C, bool write_state)
 {
     constexpr int STATE_LEN = 9; // (4 - 1) * 3
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -76,12 +77,14 @@ __global__ void ple_dilated_conv1d_add_kernel(
     }
 
     auto get_val = [&](int idx) -> float {
-        // idx in [0, STATE_LEN + M - 1]: < STATE_LEN from initial hist, >= STATE_LEN from gated_normed
         if (idx < STATE_LEN) return hist[idx];
         return __bfloat162float(gated_normed[(size_t)(idx - STATE_LEN) * C + c]);
     };
 
     for (int t = 0; t < M; ++t) {
+        if (save_gated_normed) {
+            save_gated_normed[(size_t)t * C + c] = gated_normed[(size_t)t * C + c];
+        }
         float acc = w0 * get_val(t + 0) +
                     w1 * get_val(t + 3) +
                     w2 * get_val(t + 6) +
@@ -92,9 +95,29 @@ __global__ void ple_dilated_conv1d_add_kernel(
         hyper_state[(size_t)t * C + c] = __float2bfloat16(hs + gv + conv_out);
     }
 
-    // Write back new rolling state = last STATE_LEN elements of concat(hist, gated_normed)
+    if (write_state) {
+        for (int s = 0; s < STATE_LEN; ++s) {
+            conv_state[(size_t)s * C + c] = __float2bfloat16(get_val(M + s));
+        }
+    }
+}
+
+__global__ void ple_conv_commit_kernel(
+    const __nv_bfloat16* __restrict__ saved_gated_normed, // [stride_m, C]
+    __nv_bfloat16* __restrict__ conv_state,               // [9, C]
+    int n_accept, int C)
+{
+    constexpr int STATE_LEN = 9;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    __nv_bfloat16 hist[STATE_LEN];
+    #pragma unroll
+    for (int s = 0; s < STATE_LEN; ++s) hist[s] = conv_state[(size_t)s * C + c];
     for (int s = 0; s < STATE_LEN; ++s) {
-        conv_state[(size_t)s * C + c] = __float2bfloat16(get_val(M + s));
+        int idx = n_accept + s;
+        conv_state[(size_t)s * C + c] = (idx < STATE_LEN)
+            ? hist[idx]
+            : saved_gated_normed[(size_t)(idx - STATE_LEN) * C + c];
     }
 }
 
@@ -112,25 +135,36 @@ inline void launch_ple_layer(
     __nv_bfloat16* scratch_gv,      // [M, 8192]
     __nv_bfloat16* scratch_gv_norm, // [M, 8192]
     int M, int H, int hc_count, float eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool verify_readonly = false,
+    __nv_bfloat16* save_gv_norm = nullptr)
 {
     const int C = hc_count * H; // 8192
 
-    // 1. key_proj + norm_key, value_proj, norm_query
     launch_gemm_bf16(ple_emb, ple.key_proj, scratch_key, M, C, H, stream);
     launch_rmsnorm_grouped(scratch_key, ple.norm_key, scratch_key, M, C, H, true, eps, stream);
     launch_gemm_bf16(ple_emb, ple.value_proj, scratch_val, M, H, H, stream);
     launch_rmsnorm_grouped(hyper_state, ple.norm_query, scratch_query, M, C, H, true, eps, stream);
 
-    // 2. Signed-sqrt gate * broadcast value
     detail::ple_gate_value_kernel<<<M * hc_count, 256, 0, stream>>>(
         scratch_key, scratch_query, scratch_val, scratch_gv, H, hc_count);
     CHECK_CUDA(cudaGetLastError());
 
-    // 3. norm_conv -> dilated causal conv1d (k=4, d=3, silu) -> residual add
     launch_rmsnorm_grouped(scratch_gv, ple.norm_conv, scratch_gv_norm, M, C, H, true, eps, stream);
     detail::ple_dilated_conv1d_add_kernel<<<(C + 255) / 256, 256, 0, stream>>>(
-        hyper_state, scratch_gv, scratch_gv_norm, ple.conv1d_w, conv_state, M, C);
+        hyper_state, scratch_gv, scratch_gv_norm, ple.conv1d_w, conv_state,
+        verify_readonly ? save_gv_norm : nullptr, M, C, !verify_readonly);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+inline void launch_ple_conv_commit(
+    const __nv_bfloat16* saved_gv_norm,
+    __nv_bfloat16* conv_state,
+    int n_accept, int C,
+    cudaStream_t stream)
+{
+    if (n_accept <= 0) return;
+    detail::ple_conv_commit_kernel<<<(C + 255) / 256, 256, 0, stream>>>(saved_gv_norm, conv_state, n_accept, C);
     CHECK_CUDA(cudaGetLastError());
 }
 

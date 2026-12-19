@@ -77,7 +77,8 @@ void HostTableEngine::gather_and_upload(
     int num_tokens,
     __nv_bfloat16* d_embed_out,
     __nv_bfloat16* d_ple_emb_out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool advance_state)
 {
     if (num_tokens <= 0 || num_tokens > max_batch_) {
         std::fprintf(stderr, "[l4-engine] HostTableEngine num_tokens=%d out of range [1, %d]\n",
@@ -85,6 +86,7 @@ void HostTableEngine::gather_and_upload(
         std::exit(1);
     }
 
+    const int64_t saved_p2 = prev2_, saved_p1 = prev1_;
     const int H = cfg_.hidden_size;
     // 1. Gather untied BF16 embed_tokens rows (4 KiB / token)
     for (int t = 0; t < num_tokens; ++t) {
@@ -125,6 +127,22 @@ void HostTableEngine::gather_and_upload(
         }
         CHECK_CUDA(cudaMemcpyAsync(d_ple_emb_out, h_ple_pinned_, xfer_bytes, cudaMemcpyHostToDevice, stream));
     }
+    if (!advance_state) {
+        prev2_ = saved_p2;
+        prev1_ = saved_p1;
+    }
+}
+
+void HostTableEngine::gather_embed_only(const int64_t* token_ids, int num_tokens, __nv_bfloat16* d_embed_out, cudaStream_t stream) {
+    const int H = cfg_.hidden_size;
+    for (int t = 0; t < num_tokens; ++t) {
+        int64_t tid = token_ids[t];
+        std::memcpy(h_embed_pinned_ + (size_t)t * H,
+                    tables_->embed_tokens.data() + (size_t)tid * H,
+                    (size_t)H * sizeof(uint16_t));
+    }
+    CHECK_CUDA(cudaMemcpyAsync(d_embed_out, h_embed_pinned_, (size_t)num_tokens * H * sizeof(uint16_t),
+                               cudaMemcpyHostToDevice, stream));
 }
 
 } // namespace l4

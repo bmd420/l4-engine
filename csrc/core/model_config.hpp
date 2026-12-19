@@ -71,4 +71,28 @@ struct Qwen4Config {
     int ngram_head_dim() const { return ple_embed_dim / ngram_heads(); }                // 128
 };
 
+// Exact RadixArk/Qwen4-35B-A3B-Dflash2 block-diffusion draft model configuration.
+struct DFlash2Config {
+    int vocab_size = 248320;
+    int hidden_size = 2048;
+    int intermediate_size = 6144;
+    int num_hidden_layers = 5;
+    int num_attention_heads = 16;
+    int num_key_value_heads = 2;
+    int head_dim = 128;
+    int sliding_window = 2048;
+    float rope_theta = 10000000.0f;
+    float rms_norm_eps = 1e-6f;
+
+    int block_size = 8; // 1 anchor + 7 proposals
+    int mask_token_id = 248077;
+    int conv_kernel_size = 2;
+    int conv_group_size = 16;
+    int conv_num_groups = 128; // 2048 / 16
+    int selector_rank = 256;
+    int selector_top_k = 16;
+    int num_target_layers = 5;
+    int target_layer_ids[5] = {20, 24, 28, 32, 36}; // SGLang attn_in_next = [19,23,27,31,35] + 1!
+};
+
 } // namespace l4

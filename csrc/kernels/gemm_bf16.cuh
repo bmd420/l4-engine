@@ -10,7 +10,7 @@ namespace l4 {
 
 namespace detail {
 
-// Fast vectorized BF16 GEMV for small M (1..4) or narrow N (e.g. N=1, 4, 32).
+// Fast vectorized BF16 GEMV for small M (1..8) or narrow N (e.g. N=1, 4, 32).
 // Grid: [ceil(N / WARPS)], Block: 256 (8 warps, 1 row per warp).
 template <int MAX_M, bool OUT_F32>
 __global__ void bf16_gemv_kernel(
@@ -82,6 +82,73 @@ __global__ void bf16_gemv_kernel(
                 reinterpret_cast<__nv_bfloat16*>(Y)[(size_t)m * N + row] = __float2bfloat16(v);
             }
         }
+    }
+}
+
+// Cooperative 1-row-per-CTA BF16 GEMV for tiny N (e.g. block_inject [4x8192], shared_gate [1x2048])!
+// All 8 warps (256 threads) split K collaboratively, avoiding 1-CTA starvation on L4.
+template <int MAX_M, bool OUT_F32>
+__global__ void bf16_gemv_coop_row_kernel(
+    const __nv_bfloat16* __restrict__ X, // [M, K]
+    const __nv_bfloat16* __restrict__ W, // [N, K]
+    void* __restrict__ Y,                // [M, N]
+    int M, int N, int K, float scale_out)
+{
+    constexpr int WARPS = 8;
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+
+    __shared__ float s_red[WARPS][MAX_M];
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    const int k_vec8 = K >> 3;
+    const uint4* w_v = reinterpret_cast<const uint4*>(W + (size_t)row * K);
+
+    for (int k8 = threadIdx.x; k8 < k_vec8; k8 += blockDim.x) {
+        uint4 wq = w_v[k8];
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wq);
+        float2 wf0 = __bfloat1622float2(wp[0]);
+        float2 wf1 = __bfloat1622float2(wp[1]);
+        float2 wf2 = __bfloat1622float2(wp[2]);
+        float2 wf3 = __bfloat1622float2(wp[3]);
+
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m >= M) break;
+            uint4 xq = reinterpret_cast<const uint4*>(X + (size_t)m * K)[k8];
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xq);
+            float2 xf0 = __bfloat1622float2(xp[0]);
+            float2 xf1 = __bfloat1622float2(xp[1]);
+            float2 xf2 = __bfloat1622float2(xp[2]);
+            float2 xf3 = __bfloat1622float2(xp[3]);
+            acc[m] += wf0.x * xf0.x + wf0.y * xf0.y + wf1.x * xf1.x + wf1.y * xf1.y +
+                      wf2.x * xf2.x + wf2.y * xf2.y + wf3.x * xf3.x + wf3.y * xf3.y;
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m >= M) break;
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane_id == 0) s_red[warp_id][m] = v;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < M) {
+        int m = threadIdx.x;
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < WARPS; ++w) sum += s_red[w][m];
+        sum *= scale_out;
+        if constexpr (OUT_F32) reinterpret_cast<float*>(Y)[(size_t)m * N + row] = sum;
+        else reinterpret_cast<__nv_bfloat16*>(Y)[(size_t)m * N + row] = __float2bfloat16(sum);
     }
 }
 
@@ -231,18 +298,33 @@ inline void launch_gemm_bf16(
     cudaStream_t stream,
     float scale_out = 1.0f)
 {
-    if (M <= 4 || N < 64) {
-        int blocks = (N + 7) / 8;
-        if (M == 1) {
-            detail::bf16_gemv_kernel<1, false><<<blocks, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
-        } else if (M <= 4) {
-            detail::bf16_gemv_kernel<4, false><<<blocks, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+    if (M <= 8 || N < 64) {
+        if (N <= 16 && K >= 1024 && (K % 8 == 0)) {
+            if (M == 1) {
+                detail::bf16_gemv_coop_row_kernel<1, false><<<N, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else if (M <= 8) {
+                detail::bf16_gemv_coop_row_kernel<8, false><<<N, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else {
+                for (int m0 = 0; m0 < M; m0 += 8) {
+                    int mc = (M - m0 < 8) ? (M - m0) : 8;
+                    detail::bf16_gemv_coop_row_kernel<8, false><<<N, 256, 0, stream>>>(
+                        X + (size_t)m0 * K, W, Y + (size_t)m0 * N, mc, N, K, scale_out);
+                }
+            }
         } else {
-            // Chunk M in steps of 4 when N < 64 (e.g. N=1, 4, 32 during prefill)
-            for (int m0 = 0; m0 < M; m0 += 4) {
-                int mc = (M - m0 < 4) ? (M - m0) : 4;
-                detail::bf16_gemv_kernel<4, false><<<blocks, 256, 0, stream>>>(
-                    X + (size_t)m0 * K, W, Y + (size_t)m0 * N, mc, N, K, scale_out);
+            int blocks = (N + 7) / 8;
+            if (M == 1) {
+                detail::bf16_gemv_kernel<1, false><<<blocks, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else if (M <= 4) {
+                detail::bf16_gemv_kernel<4, false><<<blocks, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else if (M <= 8) {
+                detail::bf16_gemv_kernel<8, false><<<blocks, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else {
+                for (int m0 = 0; m0 < M; m0 += 8) {
+                    int mc = (M - m0 < 8) ? (M - m0) : 8;
+                    detail::bf16_gemv_kernel<8, false><<<blocks, 256, 0, stream>>>(
+                        X + (size_t)m0 * K, W, Y + (size_t)m0 * N, mc, N, K, scale_out);
+                }
             }
         }
     } else {
@@ -261,15 +343,33 @@ inline void launch_gemm_bf16_f32out(
     cudaStream_t stream,
     float scale_out = 1.0f)
 {
-    if (M <= 4 || N < 64) {
-        int blocks = (N + 7) / 8;
-        if (M == 1) {
-            detail::bf16_gemv_kernel<1, true><<<blocks, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+    if (M <= 8 || N < 64) {
+        if (N <= 16 && K >= 1024 && (K % 8 == 0)) {
+            if (M == 1) {
+                detail::bf16_gemv_coop_row_kernel<1, true><<<N, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else if (M <= 8) {
+                detail::bf16_gemv_coop_row_kernel<8, true><<<N, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else {
+                for (int m0 = 0; m0 < M; m0 += 8) {
+                    int mc = (M - m0 < 8) ? (M - m0) : 8;
+                    detail::bf16_gemv_coop_row_kernel<8, true><<<N, 256, 0, stream>>>(
+                        X + (size_t)m0 * K, W, Y + (size_t)m0 * N, mc, N, K, scale_out);
+                }
+            }
         } else {
-            for (int m0 = 0; m0 < M; m0 += 4) {
-                int mc = (M - m0 < 4) ? (M - m0) : 4;
-                detail::bf16_gemv_kernel<4, true><<<blocks, 256, 0, stream>>>(
-                    X + (size_t)m0 * K, W, Y + (size_t)m0 * N, mc, N, K, scale_out);
+            int blocks = (N + 7) / 8;
+            if (M == 1) {
+                detail::bf16_gemv_kernel<1, true><<<blocks, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else if (M <= 4) {
+                detail::bf16_gemv_kernel<4, true><<<blocks, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else if (M <= 8) {
+                detail::bf16_gemv_kernel<8, true><<<blocks, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
+            } else {
+                for (int m0 = 0; m0 < M; m0 += 8) {
+                    int mc = (M - m0 < 8) ? (M - m0) : 8;
+                    detail::bf16_gemv_kernel<8, true><<<blocks, 256, 0, stream>>>(
+                        X + (size_t)m0 * K, W, Y + (size_t)m0 * N, mc, N, K, scale_out);
+                }
             }
         }
     } else {

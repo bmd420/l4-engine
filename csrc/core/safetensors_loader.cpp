@@ -324,12 +324,52 @@ void load_qwen4_safetensors(
         upload_bytes(dst, tmp.data(), count * sizeof(float));
     };
 
-    auto match_hc = [&](const std::string& rem, HyperConnWeights& hc, const uint8_t* raw, size_t nbytes) -> bool {
-        if (rem == "hc_norm.weight") { upload_bytes(hc.hc_norm, raw, nbytes); return true; }
-        if (rem == "input_mix_weight_down.weight") { upload_bytes(hc.mix_down, raw, nbytes); return true; }
-        if (rem == "input_mix_weight_up.weight") { upload_bytes(hc.mix_up, raw, nbytes); return true; }
+    auto upload_bf16_as_fp8_b128 = [&](FP8Block128Weight& dst, const uint8_t* raw, size_t nbytes) {
+        const int N = dst.N, K = dst.K;
+        if (nbytes != (size_t)N * K * 2) {
+            std::fprintf(stderr, "[l4-engine] FP8 mHC quant size mismatch: got %zu expected %zu\n",
+                         nbytes, (size_t)N * K * 2);
+            std::exit(1);
+        }
+        const int n_blks = (N + 127) / 128;
+        const int k_blks = (K + 127) / 128;
+        std::vector<uint8_t> h_fp8((size_t)N * K);
+        std::vector<float> h_sc((size_t)n_blks * k_blks);
+        const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(raw);
+        if (n_blks >= 6) {
+            int nt = 6;
+            std::vector<std::thread> pool;
+            for (int t = 0; t < nt; ++t) {
+                int b0 = n_blks * t / nt;
+                int b1 = n_blks * (t + 1) / nt;
+                pool.emplace_back([&, b0, b1]() {
+                    quantize_bf16_to_fp8_b128_rows(src_bf16, h_fp8.data(), h_sc.data(), N, K, b0, b1);
+                });
+            }
+            for (auto& th : pool) th.join();
+        } else {
+            quantize_bf16_to_fp8_b128_rows(src_bf16, h_fp8.data(), h_sc.data(), N, K, 0, n_blks);
+        }
+        upload_bytes(dst.w, h_fp8.data(), h_fp8.size());
+        upload_bytes(dst.scale_inv, h_sc.data(), h_sc.size() * sizeof(float));
+        return h_fp8.size() + h_sc.size() * sizeof(float);
+    };
+
+    auto match_hc = [&](const std::string& rem, HyperConnWeights& hc, const uint8_t* raw, size_t nbytes, size_t& out_uploaded) -> bool {
+        if (rem == "hc_norm.weight") { upload_bytes(hc.hc_norm, raw, nbytes); out_uploaded = nbytes; return true; }
+        if (rem == "input_mix_weight_down.weight") {
+            out_uploaded = hc.is_fp8 ? upload_bf16_as_fp8_b128(hc.mix_down_fp8, raw, nbytes)
+                                     : (upload_bytes(hc.mix_down, raw, nbytes), nbytes);
+            return true;
+        }
+        if (rem == "input_mix_weight_up.weight") {
+            out_uploaded = hc.is_fp8 ? upload_bf16_as_fp8_b128(hc.mix_up_fp8, raw, nbytes)
+                                     : (upload_bytes(hc.mix_up, raw, nbytes), nbytes);
+            return true;
+        }
         if (rem == "block_inject_weight.weight" && hc.block_inject) {
             upload_bytes(hc.block_inject, raw, nbytes);
+            out_uploaded = nbytes;
             return true;
         }
         return false;
@@ -446,9 +486,10 @@ void load_qwen4_safetensors(
             }
             if (starts_with(name, "model.language_model.hyper_connection_mixer.")) {
                 std::string rem = name.substr(std::strlen("model.language_model.hyper_connection_mixer."));
-                if (match_hc(rem, W.final_hc_mixer, raw, nbytes)) {
+                size_t up = 0;
+                if (match_hc(rem, W.final_hc_mixer, raw, nbytes, up)) {
                     ++loaded_gpu_tensors;
-                    gpu_bytes_uploaded += nbytes;
+                    gpu_bytes_uploaded += up;
                 }
                 continue;
             }
@@ -469,14 +510,16 @@ void load_qwen4_safetensors(
 
             // Hyper-connections
             if (starts_with(lrem, "attn_hyper_connection.")) {
-                if (match_hc(lrem.substr(22), lw.attn_hc, raw, nbytes)) {
-                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                size_t up = 0;
+                if (match_hc(lrem.substr(22), lw.attn_hc, raw, nbytes, up)) {
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += up;
                 }
                 continue;
             }
             if (starts_with(lrem, "mlp_hyper_connection.")) {
-                if (match_hc(lrem.substr(21), lw.mlp_hc, raw, nbytes)) {
-                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                size_t up = 0;
+                if (match_hc(lrem.substr(21), lw.mlp_hc, raw, nbytes, up)) {
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += up;
                 }
                 continue;
             }

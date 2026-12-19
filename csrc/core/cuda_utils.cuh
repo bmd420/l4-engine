@@ -184,4 +184,64 @@ inline float fp4_e2m1_to_f32_host(uint8_t nib) {
     return LUT[nib & 0xFu];
 }
 
+// Device-side fast FP32 -> FP4 E2M1 nibble quantization (nearest-even tie to smaller mag / even)
+#ifdef __CUDACC__
+__device__ __forceinline__ uint8_t f32_to_fp4_e2m1(float x) {
+    uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    float a = fabsf(x);
+    uint8_t m;
+    // Midpoints between [0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]:
+    // 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0
+    if      (a <= 0.25f) m = 0u;
+    else if (a <  0.75f) m = 1u;
+    else if (a <= 1.25f) m = 2u;
+    else if (a <  1.75f) m = 3u;
+    else if (a <= 2.50f) m = 4u;
+    else if (a <  3.50f) m = 5u;
+    else if (a <= 5.00f) m = 6u;
+    else                 m = 7u;
+    return sign | m;
+}
+
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_dev(float x) {
+    __nv_fp8_storage_t s = __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
+    return (uint8_t)s;
+}
+#endif
+
+// Host-side single-block-128 quantizer helper (thread-safe, caller slices rows in multiples of 128).
+inline void quantize_bf16_to_fp8_b128_rows(
+    const uint16_t* src_bf16,
+    uint8_t* dst_fp8,
+    float* dst_scale_inv,
+    int N, int K, int nb_start, int nb_end)
+{
+    const int k_blks = K / 128;
+    for (int nb = nb_start; nb < nb_end; ++nb) {
+        int r0 = nb * 128;
+        int r1 = (r0 + 128 < N) ? (r0 + 128) : N;
+        for (int kb = 0; kb < k_blks; ++kb) {
+            int c0 = kb * 128;
+            float amax = 0.0f;
+            for (int r = r0; r < r1; ++r) {
+                const uint16_t* row = src_bf16 + (size_t)r * K + c0;
+                for (int c = 0; c < 128; ++c) {
+                    float v = std::fabs(bf16_bits_to_f32(row[c]));
+                    if (v > amax) amax = v;
+                }
+            }
+            float sc = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+            float inv_sc = 1.0f / sc;
+            dst_scale_inv[(size_t)nb * k_blks + kb] = sc;
+            for (int r = r0; r < r1; ++r) {
+                const uint16_t* row = src_bf16 + (size_t)r * K + c0;
+                uint8_t* drow = dst_fp8 + (size_t)r * K + c0;
+                for (int c = 0; c < 128; ++c) {
+                    drow[c] = f32_to_fp8_e4m3_host(bf16_bits_to_f32(row[c]) * inv_sc);
+                }
+            }
+        }
+    }
+}
+
 } // namespace l4

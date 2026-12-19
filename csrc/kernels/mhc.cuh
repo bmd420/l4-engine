@@ -6,6 +6,7 @@
 #include "../core/cuda_utils.cuh"
 #include "../core/qwen4_weights.hpp"
 #include "gemm_bf16.cuh"
+#include "gemm_fp8_b128.cuh"
 #include "rmsnorm.cuh"
 
 namespace l4 {
@@ -110,7 +111,8 @@ inline void launch_hc_mix(
     __nv_bfloat16* scratch_down,   // [M, hc_lowrank]
     __nv_bfloat16* scratch_up,     // [M, hc_count * H]
     int M, int H, int hc_count, int hc_lowrank, float eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool use_fp8_tc = true)
 {
     const int hc_dim = hc_count * H;
     const float inv_hc = 1.0f / (float)hc_count;
@@ -119,13 +121,21 @@ inline void launch_hc_mix(
     launch_rmsnorm_grouped(hyper_in, hc.hc_norm, scratch_normed, M, hc_dim, H, true, eps, stream);
 
     // 2. input_mix_weight_down / hc_count -> silu
-    launch_gemm_bf16(scratch_normed, hc.mix_down, scratch_down, M, hc_lowrank, hc_dim, stream, inv_hc);
+    if (hc.is_fp8) {
+        launch_gemm_fp8_b128(scratch_normed, hc.mix_down_fp8, scratch_down, M, stream, inv_hc, use_fp8_tc);
+    } else {
+        launch_gemm_bf16(scratch_normed, hc.mix_down, scratch_down, M, hc_lowrank, hc_dim, stream, inv_hc);
+    }
     int n_down = M * hc_lowrank;
     detail::silu_inplace_bf16_kernel<<<(n_down + 255) / 256, 256, 0, stream>>>(scratch_down, n_down);
     CHECK_CUDA(cudaGetLastError());
 
     // 3. input_mix_weight_up -> sigmoid * normed -> mean across hc_count
-    launch_gemm_bf16(scratch_down, hc.mix_up, scratch_up, M, hc_dim, hc_lowrank, stream, 1.0f);
+    if (hc.is_fp8) {
+        launch_gemm_fp8_b128(scratch_down, hc.mix_up_fp8, scratch_up, M, stream, 1.0f, use_fp8_tc);
+    } else {
+        launch_gemm_bf16(scratch_down, hc.mix_up, scratch_up, M, hc_dim, hc_lowrank, stream, 1.0f);
+    }
     int n_out = M * H;
     detail::hc_mix_mean_bf16_kernel<<<(n_out + 255) / 256, 256, 0, stream>>>(
         scratch_up, scratch_normed, mixed_out, M, H, hc_count);

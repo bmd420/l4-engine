@@ -27,16 +27,22 @@ public:
 
     // Reset n-gram 2-token rolling context back to [eos, eos] (start of new sequence).
     void reset_sequence();
+    void get_prev_context(int64_t& p2, int64_t& p1) const { p2 = prev2_; p1 = prev1_; }
+    void set_prev_context(int64_t p2, int64_t p1) { prev2_ = p2; prev1_ = p1; }
 
     // Gather BF16 token embeddings [num_tokens, 2048] and PLE n-gram embeddings [num_tokens, 2048]
     // into pinned host memory and asynchronously copy both to device buffers on `stream`.
-    // Advances internal 2-token n-gram history state.
+    // Advances internal 2-token n-gram history state (unless advance_state=false for speculative verify).
     void gather_and_upload(
         const int64_t* token_ids,
         int num_tokens,
         __nv_bfloat16* d_embed_out,    // [num_tokens, 2048]
         __nv_bfloat16* d_ple_emb_out,  // [num_tokens, 2048] (can be nullptr if engram disabled)
-        cudaStream_t stream);
+        cudaStream_t stream,
+        bool advance_state = true);
+
+    // Gather embeddings only (used by DFlash2 draft block [anchor, MASK, ..., MASK]).
+    void gather_embed_only(const int64_t* token_ids, int num_tokens, __nv_bfloat16* d_embed_out, cudaStream_t stream);
 
     // Pure CPU gather helper (exposed for deterministic unit parity testing!).
     void compute_ngram_ids(const int64_t* token_ids, int num_tokens, int64_t* out_ids_16);

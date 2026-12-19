@@ -147,3 +147,80 @@ Prompt: `"The capital of France is"` (`[760, 6511, 314, 9338, 369]`), `willyb23/
 
 > **Exact M1 Active-Byte Roofline Diagnosis (for Milestone 2 Planning):**
 > Exact per-token active memory read in `willyb23` (FP8 `lm_head`) = **`3,281 MiB` (`3.44 GB`)**: `1,340 MiB` FP8 dense + `769 MiB` BF16 mHC/routers/small (`654 MiB` is 81 BF16 mHC matrices!) + `566 MiB` NVFP4 routed experts + `486 MiB` FP8 `lm_head` + `120 MiB` GDN FP32 state R/W. At `264 GB/s`, the `M=1` GDDR6 hardware roof is **`13.03 ms/tok` (`76.7 tok/s`)** — M1 unoptimized is already at **71.6% of hardware speed-of-light**! Milestone 2 targets: (1) **CUDA Graphs** (`-3.5–4.0 ms/tok`), (2) **FlashDecoding split-K QSA** (kills `+4.6 ms` ctx scaling), (3) **On-the-fly FP8 mHC** (`-327 MiB` VRAM, `-1.24 ms/tok` -> `~11.8 ms/tok` / `~85 tok/s` non-spec!), and (4) **Speculative Decoding (`DFlash 2` / `Shortlist MTP`) + coalesced Tensor Core verification** to shatter the `M=1` bandwidth wall (`150–240+ tok/s`).
+
+---
+
+## Milestone 2 — L4 Speed Stack, NVFP4 QSA KV, DFlash2 Block-Diffusion & Head-to-Head vs `llama.cpp` (2026-12-19, live Colab L4 `sm_89`)
+
+All measurements on the **same Google Colab NVIDIA L4** (`22,563.12 MiB` `cuMemGetInfo` total, CUDA 13.0, zero PyTorch, `libcuda` + `libcudart` only, `-arch=sm_89`). Model: `willyb23/Qwen4-35B-A3B-NVFP4-FP8-Dense` + `RadixArk/Qwen4-35B-A3B-Dflash2` (on-the-fly FP8 dense backbone `256.27 MiB` VRAM, host-RAM codebooks `242.50 MiB`).
+
+### M2-A: Expanded Deterministic FP32 Kernel Unit Parity (`tests/test_kernels.cu`, 33/33 PASS, 0 warnings)
+
+| New / Upgraded Kernel Primitive | Test Geometry | Max Abs Err | Cosine Sim / Exact | Status |
+| :--- | :--- | ---: | ---: | :---: |
+| `gemm_fp8_b128` (`e4m3_tc`, `mma.sync.m16n8k32`) | `M=37, N=256, K=512` | `1.0538e-03` | `0.99968425` | **PASS** |
+| `gdn` speculative verify + batched 30-layer commit | `accept=5` | `0.0000e+00` | `1.00000000` | **PASS** |
+| `qsa_flash_decode` BF16 Split-K (`sp=1` / `sp=29`) | `M=15` / `M=1` (58 CTAs) | `9.74e-04` / `4.84e-04` | `0.99999860` | **PASS** |
+| `qsa_flash_decode` NVFP4 block-16 KV (`sp=29`) | `M=1` (58 CTAs) | `1.8729e-02` | `0.99502147` | **PASS** |
+| `qsa_radix_sparse` (4-pass MSB 8-bit Radix Top-K) | `budget=2, m=14` | `4.7465e-04` | `0.99999861` | **PASS** |
+| `nvfp4_moe` full layer (`M=1` / `M=5` hybrid / `M=19`) | 256 exp + FP8 shared | `4.79e-07`–`1.02e-06` | `0.99999182`–`0.99999862` | **PASS** |
+| `lm_head_fp8_batch` + 2-stage `topk_logits` (`vocab_map`) | `M=7, V=8192, K=16` | — | `exact_batch_top16_map=1` | **PASS** |
+| `dflash2_grouped_conv` (dynamic 2-tap, `gs=16`) | `M=8, H=2048, side=1` | `3.8948e-03` | `0.99999862` | **PASS** |
+| `dflash2_flash_gqa` Split-K (`sp=3`, 48 CTAs) | `W=8, pos=6, M=8` | `9.7531e-04` | `0.99999866` | **PASS** |
+| `bf16_gemv_coop_row` (1-row/CTA, 8 warps split-K) | `M=8, N=4, K=8192` | `2.3842e-07` | `1.00000000` | **PASS** |
+| `fp8_coop_row` (1-row/CTA, 4 warps split-K) | `M=8, N=256, K=8192` | `4.7700e-04` | `0.99999866` | **PASS** |
+| `fp8_gemv_k256` (16-lane half-warp, 0 dead lanes) | `M=8, N=256, K=256` | `2.4372e-04` | `0.99999860` | **PASS** |
+
+### M2-B: Cold-L2 Kernel Profiling & Fixes (`profile_cold.cu` -> `profile_fixed.cu`)
+
+| Operator (Cold L2, L4 `sm_89`) | Before | After | Speedup / Saved | Root Cause Fixed |
+| :--- | ---: | ---: | ---: | :--- |
+| `router [256×2048]` BF16 × 40 (`M=8`) | `10.08 ms` | **`0.61 ms`** | **`16.5×` (`-9.47 ms`)** | `M=8` fell into 4-CTA BF16 MMA (`BM=64` padding waste) -> `bf16_gemv_kernel<8>` |
+| `block_inject [4×8192]` BF16 × 80 (`M=8` / `M=1`) | `3.96 / 0.42 ms` | **`0.60 / 0.23 ms`** | **`6.6× / 1.8×`** | 1-CTA × 2 chunks -> `bf16_gemv_coop_row_kernel` (8 warps split-K) |
+| `mHC down [256×8192]` FP8 × 81 (`M=8` / `M=1`) | `2.55 / 0.89 ms` | **`1.01 / 0.82 ms`** | **`2.5× / 1.1×`** | 32 CTAs (26 SMs idle) -> `fp8_b128_gemv_coop_row_kernel` (256 CTAs) |
+| `mHC up [8192×256]` FP8 × 81 (`M=8` / `M=1`) | `1.44 / 0.80 ms` | **`1.06 / 0.80 ms`** | **`1.4×`** | 50% dead warp lanes -> `fp8_b128_gemv_k256_kernel` (16-lane half-warp) |
+| `MoE M=8` (56 unique exp, `99.1 MB`) × 40 | `17.92 ms` (`221 GB/s`) | **`16.95 ms` (`233.9 GB/s`)** | **`-0.97 ms`** | Hybrid `gu_coal` (`0.2731 ms`) + `dn_mma` (`0.1507 ms` vs `0.1736 ms` coal) |
+| `DFlash2 Flash GQA` × 5 (`ctx=512` / `2048`) | `1.57 / 6.14 ms` | **`0.20 / 0.72 ms`** | **`7.9× / 8.5×`** | Sequential `block_reduce_sum` -> warp-per-Q-head Split-K (`48 CTAs`) |
+| `topk_logits` (`M=7, V=248320, K=16`) | `2.794 ms` | **`0.126 ms`** | **`22.2×` (`-2.67 ms`)** | 7-CTA 16-pass scan -> 2-stage `dim3(32, 7) = 224` CTAs |
+
+*(Reference cold-L2 baselines from `profile_cold.cu`: `FP8 b128 [8192×2048] × 83.75`: `M=1 = 5.67 ms (247.9 GB/s)`, `M=8 GEMV = 6.02 ms (233.4 GB/s)` vs `e4m3TC = 7.38 ms`; `lm_head FP8 (485 MiB)`: `M=1 = 2.034 ms (250.0 GB/s)`, `M=8 = 2.133 ms (238.4 GB/s)`; `GDN rec (2.1 MiB) × 30`: `M=1 = 0.50 ms (254.0 GB/s)`, `M=8 ro = 0.58 ms`.)*
+
+### M2-C: Non-Speculative `M=1` Progression (`willyb23`, `ctx=8192`)
+
+| Configuration | Slab / VRAM (`Used / Free`) | `paris` (5→63) | `pp512` / `tg128` | `pp2048` / `tg64` | `dijkstra` (26→191) | Notes |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| M1 Baseline (BF16 mHC, no Graph, naive QSA) | `20,631 / 1,932 MiB` | `54.99 tok/s` | `483.30` / `43.90` | — | — | `+4.59 ms` ctx=512 penalty |
+| S1: + FlashDecoding + Radix Top-K + `K_TILE=128` | `20,376 / 2,187 MiB` | `55.42 tok/s` | `580.70` / `54.91` | `575.18` / `52.18` | `55.02 tok/s` | Ctx=512 penalty cut to `+0.17 ms` |
+| S2: + FP8 mHC + CUDA Graph + `e4m3` TC prefill | `20,062 / 2,501 MiB` | `61.36 tok/s` | `740.28` / `61.09` | `731.78` / `57.92` | `61.16 tok/s` | `cos=0.998957` vs S1; 100% bit-identical (`paris`/`dijkstra`/`math`) |
+| S3: S2 + `NVFP4` block-16 QSA KV | **`19,948 / 2,615 MiB`** | `61.50 tok/s` | `736.98` / `60.82` | `719.14` / `56.91` | `61.23 tok/s` | KV `-115 MiB` at 8K (`160 -> 45 MiB`); `cos=0.998286` vs S1 |
+| **E1: S2 + Coop/K256 GEMVs + `--max-chunk 512`** | `20,104 / 2,459 MiB` | **`63.82 tok/s`** | **`1,346.45` / `63.56`** | **`1,303.82` / `60.16`** | **`63.84 tok/s`** | **74.3% of `11.64 ms` byte roof; `5.44×` `llama-bench pp512`; `+0.07 ms` ctx penalty!** |
+
+### M2-D: DFlash2 Tap A/B & Shortlist A/B (`l4-engine`, `willyb23` + `RadixArk/Qwen4-35B-A3B-Dflash2` FP8)
+
+| Variant | VRAM (`Used / Free`) | `paris` (`AL`) | `pp512_tg128` (`AL`) | `pp2048_tg64` (`AL`) | `dijkstra` (`AL`) | `math` (`AL`) | `general` (`AL`) | Step Timing (`dijkstra`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Pre-fix C1 (`[19..35]`, naive GQA, Shortlist) | `20,372 / 2,191` | — (`2.27`) | — (`1.98`) | — | `39.33` (`~2.0`) | `40.01` | — | `draft=3.08 verify=52.0 commit=0.82 ms` |
+| Pre-fix C2 (`[19..35]`, naive GQA, Full 248K) | `20,340 / 2,223` | — | `56.05` (`3.53`) | — | `43.55` (`2.60`) | — (`2.42`) | — | `draft=7.85–17.58 verify=50.8–53.1 ms` |
+| **A1: Fixed `attn_in_next` `[20,24,28,32,36]`, Full 248K** | **`20,340 / 2,223`** | **`79.99` (`3.10`)** | **`199.21` (`8.00`)** | **`183.79` (`8.00`)** | **`136.91` (`5.39`)** | **`110.21` (`4.36`)** | **`63.64` (`2.54`)** | **`draft=4.69 verify=33.25 commit=0.81 ms`** |
+| A2: Fixed `hc_mean` post `[19,23,27,31,35]`, Full 248K | `20,340 / 2,223` | `60.33` (`2.41`) | `95.86` (`3.97`) | `74.20` (`3.32`) | `75.15` (`2.97`) | `59.82` (`2.42`) | `41.91` (`1.68`) | `draft=4.75 verify=33.94 commit=0.75 ms` |
+| A3: `attn_in_next` + 32 MiB Shortlist (`0..16383`) | `20,372 / 2,191` | `75.46` (`2.83`) | `75.05` (`2.98`) | `69.23` (`2.95`) | `94.58` (`3.54`) | `102.36` (`3.90`) | `54.20` (`2.10`) | `draft=2.31 verify=34.21 commit=0.87 ms` |
+| **E2: A1 + `NVFP4` QSA KV + `max_seq=32,768` (`4×` ctx)** | **`20,380 / 2,183`** | `70.06` (`3.00`) | **`194.79` (`8.00`)** | **`169.63` (`7.75`)** | **`130.51` (`5.27`)** | **`110.69` (`4.47`)** | `59.06` (`2.38`) | `draft=4.76 verify=33.98 commit=0.81 ms` |
+
+- **Tap A/B Verdict:** `attn_in_next` (`[20,24,28,32,36]`) achieved **`avg AL = 5.231`** vs `2.793` for `hc_mean` (**`+87.3%` higher acceptance**).
+- **Shortlist A/B Verdict:** After the `22.2×` 2-stage `topk_logits` fix and `8.5×` FlashDecoding draft GQA fix, **Full 248K FP8 draft head (`4.58–5.53 ms`) beat naive `0..16383` Shortlist (`2.22–3.24 ms`) on every prompt** while freeing `32 MiB` VRAM. (`--dflash2-shortlist` remains optional for future frequency-ordered vocab tables.)
+- **Exact Greedy Equivalence:** `A1`, `A2`, and `A3` generated **100% bit-identical** outputs to each other across all 4 prompts (`paris`, `dijkstra`, `math`, `general`). vs `M=1` S2: `math 192/192`, `dijkstra 152/192`, `general 19/192`, `paris 5/64` (standard BF16 rounding variance between `M=8` and `M=1` matmuls).
+- **Prefill (`A1`, `max_chunk=256`):** `pp512 = 1,100.70 tok/s` (`465.16 ms`), `pp2048 = 1,100.35 tok/s` (`1,861.22 ms`).
+
+### M2-E: Head-to-Head vs `llama-server` (`b13492`, `CUDA0: NVIDIA L4`, Same VM, `ctx=8192`)
+
+Verified `CUDA0: NVIDIA L4 (22563 MiB, 22369 MiB free)` via `llama-server --list-devices` and `nvidia-smi` (`19.5–20.4 GiB` VRAM active). `unsloth/Qwen4-35B-A3B-GGUF` `UD-IQ4_XS` (`-ngl 99 -t 6 -fa 1 -ot per_layer_token_embd=CPU -c 8192`).
+
+| Engine / Mode | VRAM (`Used / Free`) | `dijkstra` (26→192) | `math` (→192) | `pp512` (→128) | `paris` (5→64) | `pp512` Prefill |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `llama-server` No-Spec (`UD-IQ4_XS`) | `19,470 / 3,094 MiB` | `61.31 tok/s` | `63.64 tok/s` | `62.84 tok/s` | `63.28 tok/s` | **`1,449.99 tok/s`** (`560 tok`) |
+| `llama-server` Built-in MTP (`n=3`) | `20,130 / 2,434 MiB` | `93.52 tok/s` (`133/171`) | `100.84 tok/s` (`136/163`) | `120.12 tok/s` (`95/95`) | **`91.77 tok/s`** (`43/58`) | `1,605.43 tok/s` (`560 tok`) |
+| `llama-server` DFlash `Q8_0` | `20,376 / 2,188 MiB` | `83.18 tok/s` (`121/207`) | `83.34 tok/s` (`121/210`) | `124.11 tok/s` (`93/100`) | `90.73 tok/s` (`39/70`) | **`1,637.78 tok/s`** (`560 tok`) |
+| `l4-engine` M=1 (`--max-chunk 512`) | `20,104 / 2,459 MiB` | `63.84 tok/s` | `63.72 tok/s` | `63.56 tok/s` | `63.82 tok/s` | `1,346.45 tok/s` (`512 tok`) |
+| **`l4-engine` DFlash2 (`A1`, Full 248K)** | **`20,340 / 2,223 MiB`** | **`136.91 tok/s` (`1.46×` MTP)** | **`110.21 tok/s` (`1.09×` MTP)** | **`199.21 tok/s` (`1.61×` DFlash)** | `79.99 tok/s` (`0.87×` MTP) | `1,100.70 tok/s` (`chunk=256`) |
+
+- **Note:** On the earlier `task-812` attempt, `llama-server` silently lacked `cu12` runtime libraries (`0 MiB` VRAM, ~9 tok/s CPU fallback); those numbers were discarded and never recorded. Only verified GPU runs (`task-832`) are logged above.

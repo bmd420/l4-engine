@@ -34,11 +34,15 @@ struct NVFP4ExpertWeights {
     float*   down_s2 = nullptr;     // [E] F32
 };
 
-// 4-stream Gated Residual (Hyper-Connection) weights
+// 4-stream Gated Residual (Hyper-Connection) weights.
+// mix_down [256, 8192] and mix_up [8192, 256] are exact multiples of 128x128 -> on-the-fly FP8 saves 324 MiB!
 struct HyperConnWeights {
+    bool is_fp8 = false;
     __nv_bfloat16* hc_norm = nullptr;      // [8192] (1 + w) RMSNorm grouped by 2048
-    __nv_bfloat16* mix_down = nullptr;     // [256, 8192]
-    __nv_bfloat16* mix_up = nullptr;       // [8192, 256]
+    __nv_bfloat16* mix_down = nullptr;     // [256, 8192] BF16 (when !is_fp8)
+    __nv_bfloat16* mix_up = nullptr;       // [8192, 256] BF16 (when !is_fp8)
+    FP8Block128Weight mix_down_fp8;        // [256, 8192] FP8  (when is_fp8)
+    FP8Block128Weight mix_up_fp8;          // [8192, 256] FP8  (when is_fp8)
     __nv_bfloat16* block_inject = nullptr; // [4, 8192] (null for final hyper_connection_mixer)
 };
 
@@ -118,6 +122,7 @@ struct HostLookupTables {
 struct Qwen4Weights {
     Qwen4Config cfg;
     bool lm_head_is_fp8 = true; // default: on-the-fly per-row FP8 (486 MiB vs 970 MiB BF16)
+    bool mhc_is_fp8 = true;     // default: on-the-fly block-128 FP8 (324 MiB vs 648 MiB BF16)
 
     std::vector<DecoderLayerWeights> layers;
     HyperConnWeights final_hc_mixer;
@@ -130,7 +135,7 @@ struct Qwen4Weights {
     HostLookupTables host;
 
     // Exact static VRAM byte calculation for all weights in `cfg` (with 256B alignment slack).
-    static size_t estimate_weight_vram_bytes(const Qwen4Config& c, bool fp8_lm_head) {
+    static size_t estimate_weight_vram_bytes(const Qwen4Config& c, bool fp8_lm_head, bool fp8_mhc = true) {
         size_t total = 0;
         auto add = [&](size_t bytes) { total += align_up(bytes, L4_ALIGN); };
         auto add_fp8 = [&](int N, int K) {
@@ -139,8 +144,13 @@ struct Qwen4Weights {
         };
         auto add_hc = [&](bool combine) {
             add((size_t)c.hc_hidden_size() * 2);
-            add((size_t)c.hc_lowrank * c.hc_hidden_size() * 2);
-            add((size_t)c.hc_hidden_size() * c.hc_lowrank * 2);
+            if (fp8_mhc) {
+                add_fp8(c.hc_lowrank, c.hc_hidden_size());
+                add_fp8(c.hc_hidden_size(), c.hc_lowrank);
+            } else {
+                add((size_t)c.hc_lowrank * c.hc_hidden_size() * 2);
+                add((size_t)c.hc_hidden_size() * c.hc_lowrank * 2);
+            }
             if (combine) add((size_t)c.hc_count * c.hc_hidden_size() * 2);
         };
 
@@ -201,9 +211,10 @@ struct Qwen4Weights {
     }
 
     // Allocate all device pointers from a StaticVramSlab
-    void allocate_from_slab(StaticVramSlab& slab, const Qwen4Config& c, bool fp8_lm_head) {
+    void allocate_from_slab(StaticVramSlab& slab, const Qwen4Config& c, bool fp8_lm_head, bool fp8_mhc = true) {
         cfg = c;
         lm_head_is_fp8 = fp8_lm_head;
+        mhc_is_fp8 = fp8_mhc;
         layers.resize(c.num_hidden_layers);
 
         auto alloc_fp8 = [&](FP8Block128Weight& w, int N, int K) {
@@ -213,9 +224,15 @@ struct Qwen4Weights {
             w.scale_inv = slab.alloc<float>((size_t)((N + 127) / 128) * ((K + 127) / 128));
         };
         auto alloc_hc = [&](HyperConnWeights& hc, bool combine) {
+            hc.is_fp8 = fp8_mhc;
             hc.hc_norm = slab.alloc<__nv_bfloat16>(c.hc_hidden_size());
-            hc.mix_down = slab.alloc<__nv_bfloat16>((size_t)c.hc_lowrank * c.hc_hidden_size());
-            hc.mix_up = slab.alloc<__nv_bfloat16>((size_t)c.hc_hidden_size() * c.hc_lowrank);
+            if (fp8_mhc) {
+                alloc_fp8(hc.mix_down_fp8, c.hc_lowrank, c.hc_hidden_size());
+                alloc_fp8(hc.mix_up_fp8,   c.hc_hidden_size(), c.hc_lowrank);
+            } else {
+                hc.mix_down = slab.alloc<__nv_bfloat16>((size_t)c.hc_lowrank * c.hc_hidden_size());
+                hc.mix_up = slab.alloc<__nv_bfloat16>((size_t)c.hc_hidden_size() * c.hc_lowrank);
+            }
             hc.block_inject = combine ? slab.alloc<__nv_bfloat16>((size_t)c.hc_count * c.hc_hidden_size()) : nullptr;
         };
 

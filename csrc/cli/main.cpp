@@ -33,6 +33,7 @@ int main(int argc, char** argv) {
     int dump_layer = -1;
     std::string dump_layer_path;
     std::string dump_logits_path;
+    std::string suite_file;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -43,6 +44,15 @@ int main(int argc, char** argv) {
         else if (a == "--max-chunk" && i + 1 < argc) opts.max_prefill_chunk = std::atoi(argv[++i]);
         else if (a == "--max-layers" && i + 1 < argc) opts.max_layers = std::atoi(argv[++i]);
         else if (a == "--bf16-lm-head") opts.fp8_lm_head = false;
+        else if (a == "--bf16-mhc") opts.fp8_mhc = false;
+        else if (a == "--no-fp8-prefill") opts.fp8_tc_prefill = false;
+        else if (a == "--nvfp4-kv") opts.nvfp4_kv = true;
+        else if (a == "--no-cuda-graph") opts.use_cuda_graph = false;
+        else if (a == "--dflash2-dir" && i + 1 < argc) opts.dflash2_dir = argv[++i];
+        else if (a == "--bf16-dflash2") opts.dflash2_fp8 = false;
+        else if (a == "--dflash2-full-head") opts.dflash2_shortlist = false;
+        else if (a == "--dflash2-shortlist-size" && i + 1 < argc) opts.dflash2_shortlist_size = std::atoi(argv[++i]);
+        else if (a == "--dflash2-tap-mean") opts.dflash2_tap_hc_mean = true;
         else if (a == "--skip-engram") opts.skip_engram = true;
         else if (a == "--ignore-eos") stop_on_eos = false;
         else if (a == "--dump-layer" && i + 1 < argc) {
@@ -54,6 +64,8 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--dump-logits" && i + 1 < argc) {
             dump_logits_path = argv[++i];
+        } else if (a == "--suite-file" && i + 1 < argc) {
+            suite_file = argv[++i];
         } else if (a == "--quiet") {
             opts.verbose = false;
         }
@@ -72,6 +84,52 @@ int main(int argc, char** argv) {
 
     l4::Qwen4Runner runner;
     runner.load(model_dir, opts);
+
+    if (!suite_file.empty()) {
+        // Format per line: <label>|<max_new>|<comma_token_ids>
+        std::ifstream sf(suite_file);
+        std::string line;
+        while (std::getline(sf, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            auto p1 = line.find('|');
+            auto p2 = line.find('|', p1 + 1);
+            if (p1 == std::string::npos || p2 == std::string::npos) continue;
+            std::string label = line.substr(0, p1);
+            int mn = std::atoi(line.substr(p1 + 1, p2 - p1 - 1).c_str());
+            auto ids = parse_token_list(line.substr(p2 + 1));
+            l4::StepTiming tm;
+            auto gen = runner.generate_greedy(ids, mn, &tm, false);
+            double pp_tps = (tm.prefill_ms > 0.0) ? (tm.prefill_tokens / (tm.prefill_ms / 1000.0)) : 0.0;
+            double tg_tps = (tm.decode_ms_total > 0.0 && tm.decode_tokens > 0) ? (tm.decode_tokens / (tm.decode_ms_total / 1000.0)) : 0.0;
+            double mpt = (tm.decode_tokens > 0) ? (tm.decode_ms_total / tm.decode_tokens) : 0.0;
+            std::printf("[suite] %-24s | pp %4d in %7.2f ms (%7.2f tok/s) | tg %3d in %7.2f ms (%6.2f tok/s, %5.2f ms/tok) | VRAM %zu/%zu MiB\n",
+                        label.c_str(), tm.prefill_tokens, tm.prefill_ms, pp_tps,
+                        tm.decode_tokens, tm.decode_ms_total, tg_tps, mpt,
+                        tm.vram_used_mib, tm.vram_free_mib);
+            if (tm.spec_steps > 0) {
+                std::printf("[spec ] %-24s | steps=%d accepted=%d AL=%.3f | draft=%.2f verify=%.2f commit=%.2f ms/step\n",
+                            label.c_str(), tm.spec_steps, tm.spec_accepted_total,
+                            (double)tm.spec_accepted_total / tm.spec_steps,
+                            tm.spec_draft_ms / tm.spec_steps,
+                            tm.spec_verify_ms / tm.spec_steps,
+                            tm.spec_commit_ms / tm.spec_steps);
+            }
+            if (!dump_logits_path.empty() && label == "paris") {
+                runner.reset();
+                runner.forward_tokens(ids.data(), (int)ids.size(), true);
+                std::vector<float> logits;
+                runner.copy_logits(logits);
+                std::ofstream f(dump_logits_path, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(logits.data()), (std::streamsize)(logits.size() * sizeof(float)));
+            }
+            if (label == "dijkstra" || label == "paris" || label == "math" || label == "general") {
+                std::printf("[toks ] %s:", label.c_str());
+                for (auto t : gen) std::printf(" %lld", (long long)t);
+                std::printf("\n");
+            }
+        }
+        return 0;
+    }
 
     std::vector<float> layer_dump;
     l4::StepTiming timing;
@@ -120,5 +178,13 @@ int main(int argc, char** argv) {
                 timing.prefill_tokens, timing.prefill_ms, pp_tps,
                 timing.decode_tokens, timing.decode_ms_total, tg_tps, ms_per_tok,
                 timing.vram_used_mib, timing.vram_free_mib);
+    if (timing.spec_steps > 0) {
+        double al = (double)timing.spec_accepted_total / (double)timing.spec_steps;
+        std::printf("[cli] DFLASH2   | steps=%d accepted=%d AL=%.3f | draft=%.2f ms/step | verify=%.2f ms/step | commit=%.2f ms/step\n",
+                    timing.spec_steps, timing.spec_accepted_total, al,
+                    timing.spec_draft_ms / timing.spec_steps,
+                    timing.spec_verify_ms / timing.spec_steps,
+                    timing.spec_commit_ms / timing.spec_steps);
+    }
     return 0;
 }

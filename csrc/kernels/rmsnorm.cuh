@@ -105,6 +105,40 @@ __global__ void rmsnorm_gated_bf16_kernel(
     }
 }
 
+// Plain 1-centered RMSNorm (Qwen3 / DFlash2): out = w * x * rsqrt(mean(x^2) + eps)
+// Optional fused residual add: residual += x_add; out = rmsnorm(residual)
+__global__ void rmsnorm_1centered_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out,
+    __nv_bfloat16* __restrict__ residual_inout, // nullptr = no residual add
+    int dim,
+    float eps)
+{
+    __shared__ float smem[32];
+    const int row = blockIdx.x;
+    const __nv_bfloat16* x_row = x + (size_t)row * dim;
+    __nv_bfloat16* o_row = out + (size_t)row * dim;
+    __nv_bfloat16* r_row = residual_inout ? (residual_inout + (size_t)row * dim) : nullptr;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        float v = __bfloat162float(x_row[i]);
+        if (r_row) {
+            v = __bfloat162float(r_row[i]) + v;
+            r_row[i] = __float2bfloat16(v);
+        }
+        sum_sq += v * v;
+    }
+    float total_sq = block_reduce_sum(sum_sq, smem);
+    float inv_rms = rsqrtf(total_sq / (float)dim + eps);
+
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        float v = r_row ? __bfloat162float(r_row[i]) : __bfloat162float(x_row[i]);
+        o_row[i] = __float2bfloat16(v * inv_rms * __bfloat162float(w[i]));
+    }
+}
+
 } // namespace detail
 
 // Grouped (1 + w) RMSNorm: total_dim = num_groups * group_size.
@@ -143,6 +177,22 @@ inline void launch_rmsnorm_gated(
     int threads = (dim >= 256) ? 256 : 128;
     detail::rmsnorm_gated_bf16_kernel<<<num_rows, threads, 0, stream>>>(
         x, z, w, out, dim, eps, use_sigmoid);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+inline void launch_rmsnorm_1centered(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    __nv_bfloat16* out,
+    int num_rows,
+    int dim,
+    float eps,
+    cudaStream_t stream,
+    __nv_bfloat16* residual_inout = nullptr)
+{
+    int threads = (dim >= 512) ? 256 : 128;
+    detail::rmsnorm_1centered_bf16_kernel<<<num_rows, threads, 0, stream>>>(
+        x, w, out, residual_inout, dim, eps);
     CHECK_CUDA(cudaGetLastError());
 }
 
