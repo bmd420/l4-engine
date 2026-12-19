@@ -1,0 +1,187 @@
+// csrc/core/cuda_utils.cuh
+// Strict sm_89 CUDA error checking, precision conversion, and register unpack primitives.
+#pragma once
+
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#define CHECK_CUDA(expr)                                                                         \
+    do {                                                                                         \
+        cudaError_t _err = (expr);                                                               \
+        if (_err != cudaSuccess) {                                                               \
+            std::fprintf(stderr, "[l4-engine] CUDA Runtime Error at %s:%d (%s): %s\n", __FILE__, \
+                         __LINE__, #expr, cudaGetErrorString(_err));                             \
+            std::exit(1);                                                                        \
+        }                                                                                        \
+    } while (0)
+
+#define CHECK_CU(expr)                                                                          \
+    do {                                                                                        \
+        CUresult _res = (expr);                                                                 \
+        if (_res != CUDA_SUCCESS) {                                                             \
+            const char* _str = nullptr;                                                         \
+            cuGetErrorString(_res, &_str);                                                      \
+            std::fprintf(stderr, "[l4-engine] CUDA Driver Error at %s:%d (%s): %s (code %d)\n", \
+                         __FILE__, __LINE__, #expr, _str ? _str : "unknown", (int)_res);        \
+            std::exit(1);                                                                       \
+        }                                                                                       \
+    } while (0)
+
+namespace l4 {
+
+constexpr int L4_SM_COUNT = 58;
+constexpr size_t L4_ALIGN = 256; // 256-byte tensor alignment inside static VRAM slab
+
+constexpr size_t align_up(size_t n, size_t alignment) {
+    return (n + alignment - 1) & ~(alignment - 1);
+}
+
+// ============================================================================
+// Device-side exact FP4 E2M1 -> FP16 / BF16 register unpack (sm_89 prmt.b32)
+// ============================================================================
+#ifdef __CUDACC__
+
+// Unpacks 4 FP4 E2M1 nibbles in low 16 bits of q16 (low nibble = even col) into two half2 regs.
+__device__ __forceinline__ void unpack_fp4x4_to_half2x2(uint32_t q16, half2& r01, half2& r23) {
+    uint32_t mag = q16 & 0x7777u;
+    uint32_t hi_bytes;
+    asm volatile("prmt.b32 %0, %1, %2, %3;\n"
+                 : "=r"(hi_bytes)
+                 : "r"(0x3E3C3800u), "r"(0x46444240u), "r"(mag));
+
+    uint32_t u01, u23;
+    asm volatile("prmt.b32 %0, 0, %1, 0x5040;\n" : "=r"(u01) : "r"(hi_bytes));
+    asm volatile("prmt.b32 %0, 0, %1, 0x7060;\n" : "=r"(u23) : "r"(hi_bytes));
+
+    u01 |= ((q16 & 0x0008u) << 12) | ((q16 & 0x0080u) << 24);
+    u23 |= ((q16 & 0x0800u) << 4)  | ((q16 & 0x8000u) << 16);
+
+    r01 = *reinterpret_cast<half2*>(&u01);
+    r23 = *reinterpret_cast<half2*>(&u23);
+}
+
+// Unpacks 4 FP4 E2M1 nibbles in low 16 bits of q16 into two __nv_bfloat162 regs.
+// Exact for all 16 E2M1 encodings: 0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 (and negatives).
+__device__ __forceinline__ void unpack_fp4x4_to_bf16x2(uint32_t q16, __nv_bfloat162& r01, __nv_bfloat162& r23) {
+    uint32_t mag = q16 & 0x7777u;
+    uint32_t hi_bytes, lo_bytes;
+    asm volatile("prmt.b32 %0, %1, %2, %3;\n"
+                 : "=r"(hi_bytes)
+                 : "r"(0x3F3F3F00u), "r"(0x40404040u), "r"(mag));
+    asm volatile("prmt.b32 %0, %1, %2, %3;\n"
+                 : "=r"(lo_bytes)
+                 : "r"(0xC0800000u), "r"(0xC0804000u), "r"(mag));
+
+    uint32_t u01, u23;
+    asm volatile("prmt.b32 %0, %1, %2, 0x5140;\n" : "=r"(u01) : "r"(lo_bytes), "r"(hi_bytes));
+    asm volatile("prmt.b32 %0, %1, %2, 0x7362;\n" : "=r"(u23) : "r"(lo_bytes), "r"(hi_bytes));
+
+    u01 |= ((q16 & 0x0008u) << 12) | ((q16 & 0x0080u) << 24);
+    u23 |= ((q16 & 0x0800u) << 4)  | ((q16 & 0x8000u) << 16);
+
+    r01 = *reinterpret_cast<__nv_bfloat162*>(&u01);
+    r23 = *reinterpret_cast<__nv_bfloat162*>(&u23);
+}
+
+__device__ __forceinline__ half fp8_e4m3_to_half(uint8_t s) {
+    __half_raw hr = __nv_cvt_fp8_to_halfraw(s, __NV_E4M3);
+    return *reinterpret_cast<half*>(&hr);
+}
+
+__device__ __forceinline__ float fp8_e4m3_to_float(uint8_t s) {
+    return __half2float(fp8_e4m3_to_half(s));
+}
+
+__device__ __forceinline__ half2 fp8x2_e4m3_to_half2(uint16_t raw2) {
+    __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(raw2, __NV_E4M3);
+    return *reinterpret_cast<half2*>(&hr);
+}
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+#endif // __CUDACC__
+
+// ============================================================================
+// Host-side precision helpers (zero PyTorch, pure C++20)
+// ============================================================================
+
+inline float bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+inline uint16_t f32_to_bf16_bits_rne(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(uint32_t));
+    // Round-to-nearest-even (handles NaN preservation)
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (uint16_t)((u >> 16) | 0x0040u);
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    uint32_t rounding_bias = 0x7FFFu + lsb;
+    return (uint16_t)((u + rounding_bias) >> 16);
+}
+
+inline float fp8_e4m3_to_f32_host(uint8_t s) {
+    int sign = (s >> 7) & 1;
+    int exp = (s >> 3) & 0xF;
+    int mant = s & 0x7;
+    if (exp == 15 && mant == 7) return NAN;
+    float val = (exp == 0) ? std::ldexp((float)mant, -9) : std::ldexp(1.0f + mant / 8.0f, exp - 7);
+    return sign ? -val : val;
+}
+
+inline uint8_t f32_to_fp8_e4m3_host(float x) {
+    if (std::isnan(x)) return 0x7Fu;
+    uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    float ax = std::fabs(x);
+    if (ax >= 448.0f) return sign | 0x7Eu; // max finite E4M3 = 448.0
+    if (ax < 0.0009765625f) return sign;   // < 2^-10 rounds to 0
+    // Subnormal range: [2^-9, 2^-6) -> mant/8 * 2^-6 = mant * 2^-9
+    if (ax < 0.015625f) {
+        int m = (int)std::nearbyintf(ax * 512.0f);
+        if (m <= 0) return sign;
+        if (m >= 8) return sign | (1u << 3);
+        return sign | (uint8_t)m;
+    }
+    int e;
+    float frac = std::frexp(ax, &e); // ax = frac * 2^e, frac in [0.5, 1)
+    int exp_unbiased = e - 1;
+    float m_f = (frac * 2.0f - 1.0f) * 8.0f;
+    int m = (int)std::nearbyintf(m_f);
+    if (m == 8) {
+        m = 0;
+        exp_unbiased += 1;
+    }
+    int exp_biased = exp_unbiased + 7;
+    if (exp_biased >= 15 && m >= 7) return sign | 0x7Eu;
+    if (exp_biased > 15) return sign | 0x7Eu;
+    return sign | (uint8_t)((exp_biased << 3) | (m & 7));
+}
+
+inline float fp4_e2m1_to_f32_host(uint8_t nib) {
+    static constexpr float LUT[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    return LUT[nib & 0xFu];
+}
+
+} // namespace l4

@@ -98,3 +98,52 @@ Measured live on Google Colab NVIDIA L4 (`CUDA 13.0`, `llama.cpp b13492` CUDA 12
 | Full 248K FP8 (`M=1` decode) | **`1.954 ms`** | `260.3 GB/s` | **`7.82 ms`** | `2.0x` |
 | Full 248K FP8 (`M=5` exact verify) | **`2.091 ms`** | `243.3 GB/s` | — | **+0.14 ms to verify 5 tokens at once!** |
 | **Top-16K FP8 L2-Pinned Shortlist (`4x`)** | **`0.0240 ms/step`** | **`1,398.5 GB/s`** | **`0.096 ms`** | **`161.9x` vs BF16 (`81.4x` vs FP8)!** |
+
+---
+
+## Milestone 1 — Bare-Metal Zero-PyTorch `Qwen4-35B-A3B` Runner (2026-12-19, live Colab L4 `sm_89`)
+
+Strictly `-arch=sm_89` C++20/CUDA runtime (`libcuda`, `libcudart` only — **zero PyTorch, zero cuBLASLt**), single static `cuMemCreate`/`cuMemMap` VRAM slab, 19.11 GiB FP8 Engram + 970 MiB untied `embed_tokens` in host RAM, on-the-fly per-row FP8 `lm_head` (`970 -> 486 MiB`), tested against `willyb23/Qwen4-35B-A3B-NVFP4-FP8-Dense`.
+
+### M1-A: Deterministic FP32 Kernel Unit Parity (`tests/test_kernels.cu`, 12/12 PASS)
+
+| Kernel Primitive | Test Geometry | Max Abs Err | Cosine Sim | Status |
+| :--- | :--- | ---: | ---: | :---: |
+| `unpack_fp4x4_to_bf16x2` (`prmt.b32`) | Exhaustive 16/16 E2M1 nibbles | `0.0000e+00` | `1.00000000` | **PASS** |
+| `unpack_fp4x4_to_half2x2` (`prmt.b32`) | Exhaustive 16/16 E2M1 nibbles | `0.0000e+00` | `1.00000000` | **PASS** |
+| `rmsnorm_grouped` (`1+w`) / `rmsnorm_gated` (`1-cntrd, sigmoid`) | `[3, 4, 2048]` / `[64, 128]` | `7.81e-03` / `7.63e-03` | `0.9999986` | **PASS** |
+| `apply_partial_rope` | `M=5, H=16, D=256, RD=64, pos=17` | `3.91e-03` | `0.99999978` | **PASS** |
+| `gemm_bf16` (GEMV `M=1,3` + MMA `M=37`) | `N=256, K=512` | `1.93e-03`–`3.90e-03` | `0.9999986` | **PASS** |
+| `gemm_fp8_b128` (GEMV `M=1,3` + MMA `M=37`) | `N=256, K=512` | `1.02e-04`–`1.52e-04` | `0.9999975`–`0.9999987` | **PASS** |
+| `gdn_linear_attn` (`conv1d` + register-resident FP32 recur) | `M=7` prefill + `M=1` decode | `7.58e-06` | `0.99999860` | **PASS** |
+| `ple_engram` dilated `conv1d` (`k=4, d=3`) | `M=11` prefill + `M=1` decode | `3.90e-03` | `0.99999868` | **PASS** |
+| `qsa_sparse_attn` (full causal + sparse `budget=2`) | `M=15, H=16/2, D=256` | `9.77e-04` / `4.88e-04` | `0.9999986` | **PASS** |
+| `nvfp4_moe` full layer (256 exp + FP8 shared, dual `s2`) | `M=1` persistent / `M=9` MMA | `4.62e-07` / `7.04e-07` | `0.9999986` / `0.9999918` | **PASS** |
+| `lm_head_fp8` + 2-stage deterministic argmax | `V=8192, H=2048` | `1.91e-06` | `1.00000000` | **PASS** |
+| `mhc` 4-stream mix & inject + Engram `_shift_right_ignore_eos` | `M=5, HC=4, H=2048` | `4.07e-03` / exact | `0.9999986` / exact | **PASS** |
+
+### M1-B: Real Checkpoint End-to-End Parity vs PyTorch Oracle (`tests/verify_qwen4_parity.py`)
+
+Prompt: `"The capital of France is"` (`[760, 6511, 314, 9338, 369]`), `willyb23/Qwen4-35B-A3B-NVFP4-FP8-Dense`.
+
+| Checkpoint Stage | Cosine Sim vs Oracle | Max Abs Err | Mean Abs Err | Top-1 Token / Parity Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **Layer 0** (GDN + mHC + 256-exp NVFP4 MoE) | **`0.999960`** | `1.56e-02` | `2.02e-04` | Exact layer parity |
+| **Layer 1** (19.11 GiB Host PLE/Engram + GDN + MoE) | **`0.999952`** | `1.17e-02` | `3.35e-04` | Verifies 128-shard host Engram + dilated conv1d |
+| **Layer 3** (QSA + RoPE + Block-4 Indexer + MoE) | **`0.999849`** | `1.76e-02` | `7.54e-04` | Verifies QSA head-interleaved gate + partial RoPE |
+| **Final Hidden State (Layer 40)** | **`0.996055`** | `1.75e+00` | `1.90e-01` | After all 40 layers (norm=433.3) |
+| **248,320 Logits — BF16 `lm_head`** | **`0.997412`** | `9.05e-01` | `1.38e-01` | Top-4 rank exact match (`#1 ' Paris' 17.575 vs 17.639`) |
+| **248,320 Logits — FP8 `lm_head` (default)** | **`0.996985`** | `9.11e-01` | `1.50e-01` | Top-4 rank exact match (`#1 ' Paris' 17.567`); **first 44 greedy tokens bit-identical to BF16 `lm_head`!** |
+
+### M1-C: Milestone 1 Bare-Metal L4 Performance & Memory (Unoptimized Baseline — No CUDA Graphs / Speculation Yet)
+
+| Configuration / Benchmark | Measured Latency | Throughput | Peak VRAM (`cuMemGetInfo`) | Notes vs `llama.cpp b13492` Baseline |
+| :--- | ---: | ---: | ---: | :--- |
+| **`l4_qwen4_cli` FP8 `lm_head` (`tg64`, `ctx=5+64`)** | `18.19 ms/tok` | **`54.99 tok/s`** | **`20,631 MiB` (`1,932 MiB` free)** | Static slab: `19,875.3 MiB` weights + `226.6 MiB` states/8K KV + `41.8 MiB` scratch. Already matches `llama-bench tg128` (`53.73 tok/s`) with **0 CUDA Graphs** (~4 ms launch overhead)! |
+| **`l4_qwen4_cli` BF16 `lm_head` (`tg64`, `ctx=5+64`)** | `20.17 ms/tok` | `49.58 tok/s` | `21,115 MiB` (`1,448 MiB` free) | `+1.98 ms/tok` matches exact `484 MiB / 264 GB/s` theoretical delta (`1.92 ms`). |
+| **`l4_qwen4_cli` FP8 `lm_head` (`pp512`)** | **`1,059.38 ms`** | **`483.30 tok/s`** | **`20,631 MiB` (`1,932 MiB` free)** | **`1.95x` FASTER than `llama-bench pp512` (`247.57 tok/s`)** already in M1! |
+| **`l4_qwen4_cli` FP8 `lm_head` (`tg128` @ `ctx=512+128`)** | `22.78 ms/tok` | `43.90 tok/s` | `20,631 MiB` (`1,932 MiB` free) | `+4.6 ms/tok` vs `ctx=64` cleanly pinpointed to sequential `block_reduce_sum` per KV position in M1 QSA kernel -> Milestone 2 FlashDecoding split-K fix! |
+| **Cold Disk Load (11 shards, 93,300 GPU + 133 host tensors)** | `81.38s`–`110.9s` | — | — | Single-threaded safetensors `mmap` + `fadvise(DONTNEED)` (zero host OOM); Milestone 3 multi-stream direct HTTP loader targets <50s zero-disk boot. |
+
+> **Exact M1 Active-Byte Roofline Diagnosis (for Milestone 2 Planning):**
+> Exact per-token active memory read in `willyb23` (FP8 `lm_head`) = **`3,281 MiB` (`3.44 GB`)**: `1,340 MiB` FP8 dense + `769 MiB` BF16 mHC/routers/small (`654 MiB` is 81 BF16 mHC matrices!) + `566 MiB` NVFP4 routed experts + `486 MiB` FP8 `lm_head` + `120 MiB` GDN FP32 state R/W. At `264 GB/s`, the `M=1` GDDR6 hardware roof is **`13.03 ms/tok` (`76.7 tok/s`)** — M1 unoptimized is already at **71.6% of hardware speed-of-light**! Milestone 2 targets: (1) **CUDA Graphs** (`-3.5–4.0 ms/tok`), (2) **FlashDecoding split-K QSA** (kills `+4.6 ms` ctx scaling), (3) **On-the-fly FP8 mHC** (`-327 MiB` VRAM, `-1.24 ms/tok` -> `~11.8 ms/tok` / `~85 tok/s` non-spec!), and (4) **Speculative Decoding (`DFlash 2` / `Shortlist MTP`) + coalesced Tensor Core verification** to shatter the `M=1` bandwidth wall (`150–240+ tok/s`).

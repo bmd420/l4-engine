@@ -1,0 +1,686 @@
+// csrc/core/safetensors_loader.cpp
+// Bare-metal C++20 multi-threaded safetensors loader for Qwen4-35B-A3B (willyb23 NVFP4 + FP8-Dense).
+#include "safetensors_loader.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <vector>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace l4 {
+
+namespace {
+
+// Minimal strict JSON parser for safetensors header:
+// {"key": {"dtype": "BF16", "shape": [2048, 512], "data_offsets": [0, 2097152]}, "__metadata__": {...}}
+struct JsonCursor {
+    const char* p;
+    const char* end;
+
+    void skip_ws() {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+    }
+
+    void expect(char c) {
+        skip_ws();
+        if (p >= end || *p != c) {
+            std::fprintf(stderr, "[l4-engine] Safetensors JSON parse error: expected '%c' got '%c'\n",
+                         c, p < end ? *p : '?');
+            std::exit(1);
+        }
+        ++p;
+    }
+
+    std::string parse_string() {
+        expect('"');
+        std::string out;
+        while (p < end && *p != '"') {
+            if (*p == '\\') {
+                ++p;
+                if (p < end) out.push_back(*p++);
+            } else {
+                out.push_back(*p++);
+            }
+        }
+        expect('"');
+        return out;
+    }
+
+    int64_t parse_int64() {
+        skip_ws();
+        bool neg = false;
+        if (p < end && *p == '-') { neg = true; ++p; }
+        int64_t val = 0;
+        while (p < end && *p >= '0' && *p <= '9') {
+            val = val * 10 + (*p - '0');
+            ++p;
+        }
+        return neg ? -val : val;
+    }
+
+    void skip_value() {
+        skip_ws();
+        if (p >= end) return;
+        if (*p == '"') {
+            parse_string();
+        } else if (*p == '{') {
+            ++p;
+            skip_ws();
+            if (p < end && *p == '}') { ++p; return; }
+            while (p < end) {
+                parse_string();
+                expect(':');
+                skip_value();
+                skip_ws();
+                if (p < end && *p == ',') { ++p; continue; }
+                expect('}');
+                break;
+            }
+        } else if (*p == '[') {
+            ++p;
+            skip_ws();
+            if (p < end && *p == ']') { ++p; return; }
+            while (p < end) {
+                skip_value();
+                skip_ws();
+                if (p < end && *p == ',') { ++p; continue; }
+                expect(']');
+                break;
+            }
+        } else {
+            while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r') ++p;
+        }
+    }
+};
+
+struct MappedFile {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+#if defined(__linux__)
+    int fd = -1;
+#else
+    std::vector<uint8_t> fallback;
+#endif
+
+    bool open(const std::string& path) {
+#if defined(__linux__)
+        fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) { ::close(fd); fd = -1; return false; }
+        size = (size_t)st.st_size;
+        void* ptr = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (ptr == MAP_FAILED) { ::close(fd); fd = -1; return false; }
+        ::madvise(ptr, size, MADV_SEQUENTIAL);
+        data = static_cast<const uint8_t*>(ptr);
+        return true;
+#else
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        size = (size_t)f.tellg();
+        f.seekg(0);
+        fallback.resize(size);
+        f.read(reinterpret_cast<char*>(fallback.data()), size);
+        data = fallback.data();
+        return true;
+#endif
+    }
+
+    void close() {
+#if defined(__linux__)
+        if (data) {
+            ::munmap(const_cast<uint8_t*>(data), size);
+            data = nullptr;
+        }
+        if (fd >= 0) {
+            // Release page cache so 52 GiB Colab host RAM doesn't double-buffer 19.11 GiB Engram!
+            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+            fd = -1;
+        }
+#else
+        fallback.clear();
+        data = nullptr;
+#endif
+        size = 0;
+    }
+
+    ~MappedFile() { close(); }
+};
+
+bool starts_with(const std::string& s, const char* pref) {
+    size_t n = std::strlen(pref);
+    return s.size() >= n && s.compare(0, n, pref) == 0;
+}
+
+// Parse "<prefix><int>.<rest>"
+bool parse_indexed(const std::string& s, const char* pref, int& idx, std::string& rest) {
+    size_t n = std::strlen(pref);
+    if (!starts_with(s, pref)) return false;
+    size_t p = n;
+    if (p >= s.size() || s[p] < '0' || s[p] > '9') return false;
+    int val = 0;
+    while (p < s.size() && s[p] >= '0' && s[p] <= '9') {
+        val = val * 10 + (s[p] - '0');
+        ++p;
+    }
+    if (p >= s.size() || s[p] != '.') return false;
+    idx = val;
+    rest = s.substr(p + 1);
+    return true;
+}
+
+} // namespace
+
+SafetensorsShard parse_safetensors_header(const std::string& filepath) {
+    std::ifstream f(filepath, std::ios::binary);
+    if (!f) {
+        std::fprintf(stderr, "[l4-engine] Failed to open safetensors shard: %s\n", filepath.c_str());
+        std::exit(1);
+    }
+    uint64_t header_len = 0;
+    f.read(reinterpret_cast<char*>(&header_len), 8);
+    if (!f || header_len == 0 || header_len > 256ULL * 1024 * 1024) {
+        std::fprintf(stderr, "[l4-engine] Invalid safetensors header length (%llu) in %s\n",
+                     (unsigned long long)header_len, filepath.c_str());
+        std::exit(1);
+    }
+    std::string hdr(header_len, '\0');
+    f.read(hdr.data(), (std::streamsize)header_len);
+
+    SafetensorsShard shard;
+    shard.filepath = filepath;
+    shard.data_base_offset = 8 + (size_t)header_len;
+
+    JsonCursor cur{hdr.data(), hdr.data() + hdr.size()};
+    cur.expect('{');
+    cur.skip_ws();
+    if (cur.p < cur.end && *cur.p == '}') return shard;
+
+    while (cur.p < cur.end) {
+        std::string name = cur.parse_string();
+        cur.expect(':');
+        if (name == "__metadata__") {
+            cur.skip_value();
+        } else {
+            SafetensorEntry e;
+            cur.expect('{');
+            cur.skip_ws();
+            while (cur.p < cur.end && *cur.p != '}') {
+                std::string field = cur.parse_string();
+                cur.expect(':');
+                if (field == "dtype") {
+                    e.dtype = cur.parse_string();
+                } else if (field == "shape") {
+                    cur.expect('[');
+                    cur.skip_ws();
+                    if (cur.p < cur.end && *cur.p != ']') {
+                        while (cur.p < cur.end) {
+                            e.shape.push_back(cur.parse_int64());
+                            cur.skip_ws();
+                            if (cur.p < cur.end && *cur.p == ',') { ++cur.p; continue; }
+                            break;
+                        }
+                    }
+                    cur.expect(']');
+                } else if (field == "data_offsets") {
+                    cur.expect('[');
+                    e.offset_start = (size_t)cur.parse_int64();
+                    cur.expect(',');
+                    e.offset_end = (size_t)cur.parse_int64();
+                    cur.expect(']');
+                } else {
+                    cur.skip_value();
+                }
+                cur.skip_ws();
+                if (cur.p < cur.end && *cur.p == ',') ++cur.p;
+                cur.skip_ws();
+            }
+            cur.expect('}');
+            shard.tensors.emplace(std::move(name), std::move(e));
+        }
+        cur.skip_ws();
+        if (cur.p < cur.end && *cur.p == ',') { ++cur.p; continue; }
+        cur.expect('}');
+        break;
+    }
+    return shard;
+}
+
+void load_qwen4_safetensors(
+    const std::string& model_dir,
+    Qwen4Weights& W,
+    int max_layers,
+    bool skip_engram,
+    bool verbose)
+{
+    auto t0 = std::chrono::steady_clock::now();
+    const auto& cfg = W.cfg;
+    const int num_layers = (max_layers > 0 && max_layers < cfg.num_hidden_layers)
+                               ? max_layers
+                               : cfg.num_hidden_layers;
+
+    // Collect all .safetensors files in sorted order
+    std::vector<std::string> shard_paths;
+    for (const auto& ent : fs::directory_iterator(model_dir)) {
+        if (ent.is_regular_file() && ent.path().extension() == ".safetensors") {
+            shard_paths.push_back(ent.path().string());
+        }
+    }
+    std::sort(shard_paths.begin(), shard_paths.end());
+    if (shard_paths.empty()) {
+        std::fprintf(stderr, "[l4-engine] No .safetensors files found in %s\n", model_dir.c_str());
+        std::exit(1);
+    }
+
+    // Prepare host buffers
+    W.host.embed_tokens.resize((size_t)cfg.vocab_size * cfg.hidden_size);
+    if (!skip_engram) {
+        W.host.ngram_shards.resize(cfg.split_ngram_parts);
+    }
+
+    // Host accumulators for tiny scalar weight_scale_2 arrays (avoids 30,720 tiny 4-byte HtoD calls!)
+    std::vector<std::vector<float>> h_gu_s2(num_layers, std::vector<float>(cfg.num_experts * 2, 0.0f));
+    std::vector<std::vector<float>> h_dn_s2(num_layers, std::vector<float>(cfg.num_experts, 0.0f));
+
+    // Pinned 16 MiB staging buffer for fast PCIe HtoD DMA (avoids pageable bounce overhead)
+    constexpr size_t STAGE_BYTES = 16ULL * 1024 * 1024;
+    uint8_t* pinned_stage = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&pinned_stage, STAGE_BYTES, cudaHostAllocDefault));
+
+    auto upload_bytes = [&](void* dst, const void* src, size_t nbytes) {
+        const uint8_t* s = static_cast<const uint8_t*>(src);
+        uint8_t* d = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            size_t chunk = std::min(STAGE_BYTES, nbytes - done);
+            std::memcpy(pinned_stage, s + done, chunk);
+            CHECK_CUDA(cudaMemcpy(d + done, pinned_stage, chunk, cudaMemcpyHostToDevice));
+            done += chunk;
+        }
+    };
+
+    auto upload_bf16_as_f32 = [&](float* dst, const uint8_t* src, size_t count) {
+        std::vector<float> tmp(count);
+        for (size_t i = 0; i < count; ++i) {
+            uint16_t b;
+            std::memcpy(&b, src + i * 2, 2);
+            tmp[i] = bf16_bits_to_f32(b);
+        }
+        upload_bytes(dst, tmp.data(), count * sizeof(float));
+    };
+
+    auto match_hc = [&](const std::string& rem, HyperConnWeights& hc, const uint8_t* raw, size_t nbytes) -> bool {
+        if (rem == "hc_norm.weight") { upload_bytes(hc.hc_norm, raw, nbytes); return true; }
+        if (rem == "input_mix_weight_down.weight") { upload_bytes(hc.mix_down, raw, nbytes); return true; }
+        if (rem == "input_mix_weight_up.weight") { upload_bytes(hc.mix_up, raw, nbytes); return true; }
+        if (rem == "block_inject_weight.weight" && hc.block_inject) {
+            upload_bytes(hc.block_inject, raw, nbytes);
+            return true;
+        }
+        return false;
+    };
+
+    auto match_fp8 = [&](const std::string& rem, const char* base, FP8Block128Weight& w,
+                         const uint8_t* raw, size_t nbytes) -> bool {
+        std::string kw = std::string(base) + ".weight";
+        std::string ks = std::string(base) + ".weight_scale_inv";
+        if (rem == kw) { upload_bytes(w.w, raw, nbytes); return true; }
+        if (rem == ks) { upload_bytes(w.scale_inv, raw, nbytes); return true; }
+        return false;
+    };
+
+    size_t loaded_gpu_tensors = 0;
+    size_t loaded_host_tensors = 0;
+    size_t skipped_tensors = 0;
+    size_t gpu_bytes_uploaded = 0;
+
+    for (size_t si = 0; si < shard_paths.size(); ++si) {
+        SafetensorsShard shard = parse_safetensors_header(shard_paths[si]);
+
+        // Quick check: does this shard contain any tensor we need?
+        bool shard_needed = false;
+        for (const auto& [name, entry] : shard.tensors) {
+            if (starts_with(name, "model.visual.") || starts_with(name, "mtp.")) continue;
+            if (skip_engram && name.find("ngram_embedding.shard_") != std::string::npos) continue;
+            int li = -1;
+            std::string lr;
+            if (parse_indexed(name, "model.language_model.layers.", li, lr) && li >= num_layers) continue;
+            shard_needed = true;
+            break;
+        }
+        if (!shard_needed) continue;
+
+        MappedFile mf;
+        if (!mf.open(shard.filepath)) {
+            std::fprintf(stderr, "[l4-engine] Failed to mmap %s\n", shard.filepath.c_str());
+            std::exit(1);
+        }
+
+        // Collect all keys in file-offset order so disk/page reads are strictly sequential!
+        struct KeyRef {
+            const std::string* name;
+            const SafetensorEntry* entry;
+        };
+        std::vector<KeyRef> ordered;
+        ordered.reserve(shard.tensors.size());
+        for (const auto& kv : shard.tensors) {
+            ordered.push_back({&kv.first, &kv.second});
+        }
+        std::sort(ordered.begin(), ordered.end(), [](const KeyRef& a, const KeyRef& b) {
+            return a.entry->offset_start < b.entry->offset_start;
+        });
+
+        for (const auto& kr : ordered) {
+            const std::string& name = *kr.name;
+            const SafetensorEntry& e = *kr.entry;
+            const uint8_t* raw = mf.data + shard.data_base_offset + e.offset_start;
+            const size_t nbytes = e.nbytes();
+
+            if (starts_with(name, "model.visual.") || starts_with(name, "mtp.")) {
+                ++skipped_tensors;
+                continue;
+            }
+
+            // Root tensors
+            if (name == "model.language_model.embed_tokens.weight") {
+                std::memcpy(W.host.embed_tokens.data(), raw, nbytes);
+                ++loaded_host_tensors;
+                continue;
+            }
+            if (name == "lm_head.weight") {
+                if (W.lm_head_is_fp8) {
+                    // On-the-fly multi-threaded per-row BF16 -> FP8 E4M3 quantization (970 MiB -> 486 MiB)
+                    const int V = cfg.vocab_size;
+                    const int H = cfg.hidden_size;
+                    std::vector<uint8_t> h_fp8((size_t)V * H);
+                    std::vector<float> h_scale(V);
+                    const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(raw);
+                    int nthreads = 6;
+                    std::vector<std::thread> pool;
+                    for (int tid = 0; tid < nthreads; ++tid) {
+                        pool.emplace_back([&, tid]() {
+                            int r0 = (int)((int64_t)V * tid / nthreads);
+                            int r1 = (int)((int64_t)V * (tid + 1) / nthreads);
+                            for (int r = r0; r < r1; ++r) {
+                                const uint16_t* row = src_bf16 + (size_t)r * H;
+                                float amax = 0.0f;
+                                for (int c = 0; c < H; ++c) {
+                                    float v = std::fabs(bf16_bits_to_f32(row[c]));
+                                    if (v > amax) amax = v;
+                                }
+                                float sc = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+                                float inv_sc = 1.0f / sc;
+                                h_scale[r] = sc;
+                                uint8_t* dst_row = h_fp8.data() + (size_t)r * H;
+                                for (int c = 0; c < H; ++c) {
+                                    dst_row[c] = f32_to_fp8_e4m3_host(bf16_bits_to_f32(row[c]) * inv_sc);
+                                }
+                            }
+                        });
+                    }
+                    for (auto& th : pool) th.join();
+                    upload_bytes(W.lm_head_fp8_w, h_fp8.data(), h_fp8.size());
+                    upload_bytes(W.lm_head_fp8_scale, h_scale.data(), h_scale.size() * sizeof(float));
+                    gpu_bytes_uploaded += h_fp8.size() + h_scale.size() * sizeof(float);
+                } else {
+                    upload_bytes(W.lm_head_bf16_w, raw, nbytes);
+                    gpu_bytes_uploaded += nbytes;
+                }
+                ++loaded_gpu_tensors;
+                continue;
+            }
+            if (starts_with(name, "model.language_model.hyper_connection_mixer.")) {
+                std::string rem = name.substr(std::strlen("model.language_model.hyper_connection_mixer."));
+                if (match_hc(rem, W.final_hc_mixer, raw, nbytes)) {
+                    ++loaded_gpu_tensors;
+                    gpu_bytes_uploaded += nbytes;
+                }
+                continue;
+            }
+
+            // Per-layer tensors
+            int layer_idx = -1;
+            std::string lrem;
+            if (!parse_indexed(name, "model.language_model.layers.", layer_idx, lrem)) {
+                ++skipped_tensors;
+                continue;
+            }
+            if (layer_idx >= num_layers) {
+                ++skipped_tensors;
+                continue;
+            }
+
+            auto& lw = W.layers[layer_idx];
+
+            // Hyper-connections
+            if (starts_with(lrem, "attn_hyper_connection.")) {
+                if (match_hc(lrem.substr(22), lw.attn_hc, raw, nbytes)) {
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                }
+                continue;
+            }
+            if (starts_with(lrem, "mlp_hyper_connection.")) {
+                if (match_hc(lrem.substr(21), lw.mlp_hc, raw, nbytes)) {
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                }
+                continue;
+            }
+
+            // Linear attention (GDN)
+            if (starts_with(lrem, "linear_attn.")) {
+                std::string r = lrem.substr(12);
+                if (match_fp8(r, "in_proj_qkv", lw.gdn.in_proj_qkv, raw, nbytes) ||
+                    match_fp8(r, "in_proj_z",   lw.gdn.in_proj_z,   raw, nbytes) ||
+                    match_fp8(r, "out_proj",    lw.gdn.out_proj,    raw, nbytes)) {
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "in_proj_a.weight") {
+                    upload_bytes(lw.gdn.in_proj_a, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "in_proj_b.weight") {
+                    upload_bytes(lw.gdn.in_proj_b, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "conv1d.weight") {
+                    upload_bytes(lw.gdn.conv1d_w, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "norm.weight") {
+                    upload_bytes(lw.gdn.norm_w, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "A_log") {
+                    if (e.dtype == "BF16") upload_bf16_as_f32(lw.gdn.A_log, raw, cfg.linear_num_value_heads);
+                    else upload_bytes(lw.gdn.A_log, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += cfg.linear_num_value_heads * 4;
+                } else if (r == "dt_bias") {
+                    if (e.dtype == "BF16") upload_bf16_as_f32(lw.gdn.dt_bias, raw, cfg.linear_num_value_heads);
+                    else upload_bytes(lw.gdn.dt_bias, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += cfg.linear_num_value_heads * 4;
+                }
+                continue;
+            }
+
+            // Full attention (QSA + Indexer)
+            if (starts_with(lrem, "self_attn.")) {
+                std::string r = lrem.substr(10);
+                if (match_fp8(r, "q_proj", lw.qsa.q_proj, raw, nbytes) ||
+                    match_fp8(r, "k_proj", lw.qsa.k_proj, raw, nbytes) ||
+                    match_fp8(r, "v_proj", lw.qsa.v_proj, raw, nbytes) ||
+                    match_fp8(r, "o_proj", lw.qsa.o_proj, raw, nbytes)) {
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "q_norm.weight") {
+                    upload_bytes(lw.qsa.q_norm, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "k_norm.weight") {
+                    upload_bytes(lw.qsa.k_norm, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "indexer.index_qk_proj.weight") {
+                    upload_bytes(lw.qsa.index_qk_proj, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "indexer.q_layernorm.weight") {
+                    upload_bytes(lw.qsa.index_q_norm, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "indexer.k_layernorm.weight") {
+                    upload_bytes(lw.qsa.index_k_norm, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                }
+                continue;
+            }
+
+            // Layer 1 PLE / Engram
+            if (starts_with(lrem, "ple.")) {
+                std::string r = lrem.substr(4);
+                if (r == "key_proj.weight") { upload_bytes(lw.ple.key_proj, raw, nbytes); ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes; }
+                else if (r == "value_proj.weight") { upload_bytes(lw.ple.value_proj, raw, nbytes); ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes; }
+                else if (r == "norm_key.weight") { upload_bytes(lw.ple.norm_key, raw, nbytes); ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes; }
+                else if (r == "norm_query.weight") { upload_bytes(lw.ple.norm_query, raw, nbytes); ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes; }
+                else if (r == "norm_conv.weight") { upload_bytes(lw.ple.norm_conv, raw, nbytes); ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes; }
+                else if (r == "conv1d.weight") { upload_bytes(lw.ple.conv1d_w, raw, nbytes); ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes; }
+                else if (r == "ple_embedding.layer_multipliers") {
+                    std::memcpy(W.host.layer_multipliers, raw, sizeof(W.host.layer_multipliers));
+                    ++loaded_host_tensors;
+                } else if (r == "ple_embedding.ngram_heads_offsets") {
+                    std::memcpy(W.host.ngram_heads_offsets, raw, sizeof(W.host.ngram_heads_offsets));
+                    ++loaded_host_tensors;
+                } else if (r == "ple_embedding.ngram_heads_vocab_sizes") {
+                    std::memcpy(W.host.ngram_heads_vocab_sizes, raw, sizeof(W.host.ngram_heads_vocab_sizes));
+                    ++loaded_host_tensors;
+                } else if (r == "ple_embedding.ngram_embedding.weight_scale") {
+                    std::memcpy(&W.host.ngram_weight_scale, raw, sizeof(float));
+                    ++loaded_host_tensors;
+                } else if (starts_with(r, "ple_embedding.ngram_embedding.shard_")) {
+                    if (skip_engram) { ++skipped_tensors; continue; }
+                    int sh_idx = -1;
+                    std::string sh_rem;
+                    if (parse_indexed(r, "ple_embedding.ngram_embedding.shard_", sh_idx, sh_rem) && sh_rem == "weight") {
+                        if (!e.shape.empty()) W.host.rows_per_shard = e.shape[0];
+                        W.host.ngram_shards[sh_idx].resize(nbytes);
+                        std::memcpy(W.host.ngram_shards[sh_idx].data(), raw, nbytes);
+                        ++loaded_host_tensors;
+                    }
+                }
+                continue;
+            }
+
+            // Sparse MoE (Router + Shared Expert + 256 NVFP4 Routed Experts)
+            if (starts_with(lrem, "mlp.")) {
+                std::string r = lrem.substr(4);
+                if (r == "gate.weight") {
+                    upload_bytes(lw.moe.router_w, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (r == "shared_expert_gate.weight") {
+                    upload_bytes(lw.moe.shared_gate_w, raw, nbytes);
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (match_fp8(r, "shared_expert.gate_proj", lw.moe.shared_gate, raw, nbytes) ||
+                           match_fp8(r, "shared_expert.up_proj",   lw.moe.shared_up,   raw, nbytes) ||
+                           match_fp8(r, "shared_expert.down_proj", lw.moe.shared_down, raw, nbytes)) {
+                    ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                } else if (starts_with(r, "experts.")) {
+                    int exp_id = -1;
+                    std::string erem;
+                    if (parse_indexed(r, "experts.", exp_id, erem)) {
+                        const size_t I = (size_t)cfg.moe_intermediate_size; // 512
+                        const size_t H = (size_t)cfg.hidden_size;           // 2048
+                        // Contiguous gate_up layout: [E, 2*I, H/2], where rows [0..I-1]=gate, [I..2I-1]=up
+                        if (erem == "gate_proj.weight") {
+                            uint8_t* dst = lw.moe.experts.gate_up_w + ((size_t)exp_id * (2 * I)) * (H / 2);
+                            upload_bytes(dst, raw, nbytes);
+                            ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                        } else if (erem == "up_proj.weight") {
+                            uint8_t* dst = lw.moe.experts.gate_up_w + ((size_t)exp_id * (2 * I) + I) * (H / 2);
+                            upload_bytes(dst, raw, nbytes);
+                            ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                        } else if (erem == "gate_proj.weight_scale") {
+                            uint8_t* dst = lw.moe.experts.gate_up_s + ((size_t)exp_id * (2 * I)) * (H / 16);
+                            upload_bytes(dst, raw, nbytes);
+                            ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                        } else if (erem == "up_proj.weight_scale") {
+                            uint8_t* dst = lw.moe.experts.gate_up_s + ((size_t)exp_id * (2 * I) + I) * (H / 16);
+                            upload_bytes(dst, raw, nbytes);
+                            ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                        } else if (erem == "gate_proj.weight_scale_2") {
+                            std::memcpy(&h_gu_s2[layer_idx][exp_id * 2 + 0], raw, sizeof(float));
+                            ++loaded_gpu_tensors;
+                        } else if (erem == "up_proj.weight_scale_2") {
+                            std::memcpy(&h_gu_s2[layer_idx][exp_id * 2 + 1], raw, sizeof(float));
+                            ++loaded_gpu_tensors;
+                        } else if (erem == "down_proj.weight") {
+                            uint8_t* dst = lw.moe.experts.down_w + (size_t)exp_id * H * (I / 2);
+                            upload_bytes(dst, raw, nbytes);
+                            ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                        } else if (erem == "down_proj.weight_scale") {
+                            uint8_t* dst = lw.moe.experts.down_s + (size_t)exp_id * H * (I / 16);
+                            upload_bytes(dst, raw, nbytes);
+                            ++loaded_gpu_tensors; gpu_bytes_uploaded += nbytes;
+                        } else if (erem == "down_proj.weight_scale_2") {
+                            std::memcpy(&h_dn_s2[layer_idx][exp_id], raw, sizeof(float));
+                            ++loaded_gpu_tensors;
+                        } else if (erem.find("input_scale") != std::string::npos) {
+                            // Activation input_scale unused in weight-only dequant path (BF16/FP16 acts)
+                            ++skipped_tensors;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        mf.close();
+        if (verbose) {
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("[loader] Shard %zu/%zu done (%.1fs) | GPU uploaded: %.2f GiB | host tensors: %zu\n",
+                        si + 1, shard_paths.size(), dt, gpu_bytes_uploaded / (1024.0 * 1024.0 * 1024.0),
+                        loaded_host_tensors);
+            std::fflush(stdout);
+        }
+    }
+
+    // Upload batched weight_scale_2 arrays for all loaded layers
+    for (int l = 0; l < num_layers; ++l) {
+        upload_bytes(W.layers[l].moe.experts.gate_up_s2, h_gu_s2[l].data(), h_gu_s2[l].size() * sizeof(float));
+        upload_bytes(W.layers[l].moe.experts.down_s2,    h_dn_s2[l].data(), h_dn_s2[l].size() * sizeof(float));
+        gpu_bytes_uploaded += (h_gu_s2[l].size() + h_dn_s2[l].size()) * sizeof(float);
+    }
+
+    CHECK_CUDA(cudaFreeHost(pinned_stage));
+
+    // Verify expected tensor counts so missing/misnamed weights fail loudly!
+    size_t expected_gpu = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        expected_gpu += 8; // attn_hc (4) + mlp_hc (4)
+        expected_gpu += cfg.is_full_attn(l) ? 13 : 12; // QSA (13) vs GDN (12)
+        if (l == cfg.ple_layer_idx) expected_gpu += 6; // PLE device tensors
+        expected_gpu += 8; // router + shared_gate_w + 3 FP8 shared (6)
+        expected_gpu += (size_t)cfg.num_experts * 9; // 256 * (gate/up/down x {w, s, s2})
+    }
+    if (num_layers == cfg.num_hidden_layers) {
+        expected_gpu += 4; // final_hc_mixer (3) + lm_head (1)
+    }
+
+    if (verbose) {
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("[loader] Complete in %.2fs | GPU tensors: %zu (expected >= %zu), %.2f GiB | Host tensors: %zu | Skipped: %zu\n",
+                    dt, loaded_gpu_tensors, expected_gpu, gpu_bytes_uploaded / (1024.0 * 1024.0 * 1024.0),
+                    loaded_host_tensors, skipped_tensors);
+        std::fflush(stdout);
+    }
+    if (loaded_gpu_tensors < expected_gpu) {
+        std::fprintf(stderr, "[l4-engine] ERROR: Loaded only %zu GPU tensors, expected at least %zu!\n",
+                     loaded_gpu_tensors, expected_gpu);
+        std::exit(1);
+    }
+}
+
+} // namespace l4
