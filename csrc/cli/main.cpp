@@ -47,6 +47,8 @@ int main(int argc, char** argv) {
         else if (a == "--bf16-mhc") opts.fp8_mhc = false;
         else if (a == "--no-fp8-prefill") opts.fp8_tc_prefill = false;
         else if (a == "--nvfp4-kv") opts.nvfp4_kv = true;
+        else if (a == "--bf16-idx-k") opts.fp8_idx_k = false;
+        else if (a == "--kv-vram-tokens" && i + 1 < argc) opts.kv_vram_tokens = std::atoi(argv[++i]);
         else if (a == "--no-cuda-graph") opts.use_cuda_graph = false;
         else if (a == "--dflash2-dir" && i + 1 < argc) opts.dflash2_dir = argv[++i];
         else if (a == "--bf16-dflash2") opts.dflash2_fp8 = false;

@@ -22,10 +22,11 @@ namespace detail {
 // If `save_pre_conv` is non-null, saves raw pre-conv x [M, C] for exact speculative rollback.
 // If `write_state` is false, conv_state is left untouched (read-only speculative verify!).
 __global__ void gdn_causal_conv1d_silu_kernel(
-    __nv_bfloat16* __restrict__ x,              // [M, C] (overwritten with SiLU(conv(x)))
+    __nv_bfloat16* __restrict__ x,              // [M, C] (overwritten with SiLU(conv(x)) if out_post==nullptr)
     const __nv_bfloat16* __restrict__ w,        // [C, 4]
     __nv_bfloat16* __restrict__ conv_state,     // [3, C]
     __nv_bfloat16* __restrict__ save_pre_conv,  // optional [M, C]
+    __nv_bfloat16* __restrict__ out_post_conv,  // optional [M, C] (if non-null, writes post-conv directly here!)
     int M, int C, bool write_state)
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -39,13 +40,14 @@ __global__ void gdn_causal_conv1d_silu_kernel(
     float h0 = __bfloat162float(conv_state[(size_t)0 * C + c]);
     float h1 = __bfloat162float(conv_state[(size_t)1 * C + c]);
     float h2 = __bfloat162float(conv_state[(size_t)2 * C + c]);
+    __nv_bfloat16* dst = out_post_conv ? out_post_conv : x;
 
     for (int t = 0; t < M; ++t) {
         __nv_bfloat16 raw_b = x[(size_t)t * C + c];
         if (save_pre_conv) save_pre_conv[(size_t)t * C + c] = raw_b;
         float cur = __bfloat162float(raw_b);
         float y = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
-        x[(size_t)t * C + c] = __float2bfloat16(silu_f32(y));
+        dst[(size_t)t * C + c] = __float2bfloat16(silu_f32(y));
         h0 = h1;
         h1 = h2;
         h2 = cur;
@@ -303,31 +305,27 @@ inline void launch_gdn_layer(
     float* save_a = nullptr,
     float* save_b = nullptr)
 {
-    // 1. Projections (FP8 block-128 for qkv/z, BF16 for a/b)
+    // 1. Projections (FP8 block-128 for qkv/z, BF16 for a/b -> write straight into save_a/save_b during verify!)
+    float* dst_a = (verify_readonly && save_a) ? save_a : scratch_a;
+    float* dst_b = (verify_readonly && save_b) ? save_b : scratch_b;
     launch_gemm_fp8_b128(x, w.in_proj_qkv, scratch_qkv, M, stream, 1.0f, use_fp8_tc);
     launch_gemm_fp8_b128(x, w.in_proj_z,   scratch_z,   M, stream, 1.0f, use_fp8_tc);
-    launch_gemm_bf16_f32out(x, w.in_proj_a, scratch_a, M, 32, 2048, stream);
-    launch_gemm_bf16_f32out(x, w.in_proj_b, scratch_b, M, 32, 2048, stream);
+    launch_gemm_bf16_f32out(x, w.in_proj_a, dst_a, M, 32, 2048, stream);
+    launch_gemm_bf16_f32out(x, w.in_proj_b, dst_b, M, 32, 2048, stream);
 
-    // 2. Causal depthwise conv1d + SiLU
+    // 2. Causal depthwise conv1d + SiLU (writes directly to save_post_conv during verify -> zero DtoD memcpy!)
+    __nv_bfloat16* qkv_post = (verify_readonly && save_post_conv) ? save_post_conv : scratch_qkv;
     detail::gdn_causal_conv1d_silu_kernel<<<(8192 + 255) / 256, 256, 0, stream>>>(
-        scratch_qkv, w.conv1d_w, conv_state, verify_readonly ? save_pre_conv : nullptr, M, 8192, !verify_readonly);
+        scratch_qkv, w.conv1d_w, conv_state,
+        verify_readonly ? save_pre_conv : nullptr,
+        (verify_readonly && save_post_conv) ? save_post_conv : nullptr,
+        M, 8192, !verify_readonly);
     CHECK_CUDA(cudaGetLastError());
-
-    if (verify_readonly && save_post_conv) {
-        CHECK_CUDA(cudaMemcpyAsync(save_post_conv, scratch_qkv, (size_t)M * 8192 * 2, cudaMemcpyDeviceToDevice, stream));
-    }
-    if (verify_readonly && save_a) {
-        CHECK_CUDA(cudaMemcpyAsync(save_a, scratch_a, (size_t)M * 32 * 4, cudaMemcpyDeviceToDevice, stream));
-    }
-    if (verify_readonly && save_b) {
-        CHECK_CUDA(cudaMemcpyAsync(save_b, scratch_b, (size_t)M * 32 * 4, cudaMemcpyDeviceToDevice, stream));
-    }
 
     // 3. Exact FP32 Gated Delta Rule recurrence (read-only during speculative verify!)
     dim3 grid(4, 32);
     detail::gdn_recurrent_step_kernel<<<grid, 128, 0, stream>>>(
-        scratch_qkv, scratch_a, scratch_b, w.A_log, w.dt_bias,
+        qkv_post, dst_a, dst_b, w.A_log, w.dt_bias,
         recurrent_state, scratch_core, M, !verify_readonly);
     CHECK_CUDA(cudaGetLastError());
 

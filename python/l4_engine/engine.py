@@ -20,11 +20,13 @@ class EngineConfig:
     dflash2: str | None = DEFAULT_DFLASH2_REPO
     tokenizer_source: str | None = None
     max_seq_len: int = 8192
-    max_prefill_chunk: int = 256
+    max_prefill_chunk: int = 512
     fp8_lm_head: bool = True
     fp8_mhc: bool = True
     fp8_tc_prefill: bool = True
     nvfp4_kv: bool = False
+    fp8_idx_k: bool = True
+    kv_vram_tokens: int = 0
     use_cuda_graph: bool = True
     dflash2_fp8: bool = True
     dflash2_shortlist: bool = False
@@ -43,6 +45,8 @@ class EngineConfig:
         opts.fp8_mhc = self.fp8_mhc
         opts.fp8_tc_prefill = self.fp8_tc_prefill
         opts.nvfp4_kv = self.nvfp4_kv
+        opts.fp8_idx_k = self.fp8_idx_k
+        opts.kv_vram_tokens = self.kv_vram_tokens
         opts.use_cuda_graph = self.use_cuda_graph
         opts.max_layers = self.max_layers
         opts.skip_engram = self.skip_engram

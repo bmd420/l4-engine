@@ -34,6 +34,8 @@ __global__ void lm_head_fp8_batch_kernel(
         for (int i = threadIdx.x; i < H; i += blockDim.x) smem_x[i] = __bfloat162float(X[i]);
         __syncthreads();
 
+        uint64_t evict_pol;
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
         const int k_vec16 = H >> 4;
         const int total_tiles = (V + WARPS - 1) / WARPS;
         for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
@@ -43,7 +45,10 @@ __global__ void lm_head_fp8_batch_kernel(
             float acc = 0.0f;
             #pragma unroll
             for (int k16 = lane_id; k16 < k_vec16; k16 += 32) {
-                uint4 wq = w_v[k16];
+                uint4 wq;
+                asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                             : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
+                             : "l"(w_v + k16), "l"(evict_pol));
                 const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
                 const float* xb = smem_x + (k16 << 4);
                 #pragma unroll
@@ -64,6 +69,8 @@ __global__ void lm_head_fp8_batch_kernel(
         }
         __syncthreads();
 
+        uint64_t evict_pol;
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
         const int k_vec16 = H >> 4;
         const int total_tiles = (V + WARPS - 1) / WARPS;
         for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
@@ -76,7 +83,10 @@ __global__ void lm_head_fp8_batch_kernel(
             for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
 
             for (int k16 = lane_id; k16 < k_vec16; k16 += 32) {
-                uint4 wq = w_v[k16];
+                uint4 wq;
+                asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                             : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
+                             : "l"(w_v + k16), "l"(evict_pol));
                 const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
                 float2 wf[8];
                 #pragma unroll

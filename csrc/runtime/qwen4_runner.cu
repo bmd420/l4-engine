@@ -61,7 +61,10 @@ __global__ void build_shortlist_identity_map_kernel(int32_t* map, int n) {
     if (i < n) map[i] = i;
 }
 
-size_t estimate_runtime_vram_bytes(const Qwen4Config& c, const DFlash2Config& dc, const RunnerOptions& opts) {
+size_t estimate_runtime_vram_bytes(
+    const Qwen4Config& c, const DFlash2Config& dc, const RunnerOptions& opts,
+    bool qsa_paged, int qsa_hot_groups)
+{
     const int L = (opts.max_layers > 0 && opts.max_layers < c.num_hidden_layers)
                       ? opts.max_layers
                       : c.num_hidden_layers;
@@ -87,13 +90,21 @@ size_t estimate_runtime_vram_bytes(const Qwen4Config& c, const DFlash2Config& dc
     add((size_t)n_lin * 32 * 128 * 128 * sizeof(float));
     add((size_t)n_lin * 3 * 8192 * 2);
     add((size_t)9 * 8192 * 2);
-    if (opts.nvfp4_kv) {
-        add((size_t)n_full * 2 * opts.max_seq_len * 2 * 128);
-        add((size_t)n_full * 2 * opts.max_seq_len * 2 * 16);
+    if (qsa_paged) {
+        add((size_t)n_full * (size_t)qsa_hot_groups * sizeof(NVFP4KVGroup));
+    } else if (opts.nvfp4_kv) {
+        add((size_t)n_full * 2 * (size_t)opts.max_seq_len * 2 * 128);
+        add((size_t)n_full * 2 * (size_t)opts.max_seq_len * 2 * 16);
     } else {
-        add((size_t)n_full * 2 * opts.max_seq_len * 2 * 256 * 2);
+        add((size_t)n_full * 2 * (size_t)opts.max_seq_len * 2 * 256 * 2);
     }
-    add((size_t)n_full * (opts.max_seq_len / 4) * 128 * 2);
+    const size_t max_groups = (size_t)(opts.max_seq_len / 4);
+    if (opts.fp8_idx_k) {
+        add((size_t)n_full * max_groups * 128);
+        add((size_t)n_full * max_groups * sizeof(float));
+    } else {
+        add((size_t)n_full * max_groups * 128 * 2);
+    }
     add((size_t)n_full * 4 * 128 * 2);
     if (use_df) {
         add((size_t)dc.num_hidden_layers * 2 * dc.sliding_window * 2 * dc.head_dim * 2);
@@ -107,8 +118,12 @@ size_t estimate_runtime_vram_bytes(const Qwen4Config& c, const DFlash2Config& dc
     add(MC * 512 * 4); // qsa_k_tmp + qsa_v_tmp
     add((size_t)QSA_MAX_SPLIT_M * 16 * QSA_DECODE_SPLITS * (2 + 256) * 4);
     add(MC * 32 * 4 * 2);
-    add(MC * (opts.max_seq_len / 4) * 4);
+    add(std::min<size_t>(MC, QSA_IDX_SCORE_TILE) * max_groups * 4); // Tiled <=16 MiB even at 1M!
     add(MC * 512 * 4);
+    if (qsa_paged) {
+        add((size_t)4096 * sizeof(NVFP4KVGroup)); // Shared 9.0 MiB cold staging window
+        add((size_t)8 * 512 * sizeof(int32_t));   // Mapped group table
+    }
     add(MC * 256 * 4 + MC * 8 * 4 * 2 + MC * 4);
     add(MC * 8 * (1024 + 512 + 2048) * 2);
     add(MC * 8 * sizeof(MoEExpertTask) + MC * 8 * 4 * 3 + 64);
@@ -129,7 +144,7 @@ size_t estimate_runtime_vram_bytes(const Qwen4Config& c, const DFlash2Config& dc
         add(MC * 256 * 2 * 2);                     // df_k, df_v
         add((size_t)8 * 6144 * 2 * 2);             // df_g, df_u
         add((size_t)7 * 2048 * 2 + 7 * 256 * 4 + 7 * 16 * 8 + 7 * 32 * 16 * 8);
-        add(4096); // device pointer tables
+        add(8192); // device pointer tables
         if (opts.dflash2_shortlist) {
             const size_t sv = (size_t)opts.dflash2_shortlist_size;
             add(sv * c.hidden_size);
@@ -167,23 +182,82 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
         opts_.dflash2_shortlist_size = std::max(1, std::min(opts_.dflash2_shortlist_size, cfg_.vocab_size));
     }
 
+    // Ensure max_seq_len is a multiple of 4 (QSA group size)
+    opts_.max_seq_len = std::max(16, (opts_.max_seq_len + 3) & ~3);
+    const int total_groups = opts_.max_seq_len / 4;
+    const int min_hot_groups = std::max(512, cfg_.indexer_budget / cfg_.indexer_compress_ratio);
+
+    // Initialize CUDA context cleanly to query actual free VRAM for auto Two-Tier sizing
+    CHECK_CUDA(cudaSetDevice(0));
+    CHECK_CUDA(cudaFree(0));
+    size_t avail_free = 0, avail_tot = 0;
+    CHECK_CU(cuMemGetInfo(&avail_free, &avail_tot));
+    const size_t vram_margin = 512ULL * 1024 * 1024;
+    const size_t vram_budget = (avail_free > vram_margin) ? (avail_free - vram_margin) : avail_free;
+
+    qsa_paged_active_ = false;
+    qsa_hot_groups_ = 0;
+    if (opts_.kv_vram_tokens > 0 && opts_.kv_vram_tokens < opts_.max_seq_len) {
+        opts_.nvfp4_kv = true;
+        qsa_paged_active_ = true;
+        qsa_hot_groups_ = std::min(total_groups, std::max(min_hot_groups, opts_.kv_vram_tokens / 4));
+    } else {
+        size_t flat_bytes = estimate_runtime_vram_bytes(cfg_, df_cfg_, opts_, false, 0);
+        if (flat_bytes > vram_budget) {
+            if (!opts_.nvfp4_kv) {
+                opts_.nvfp4_kv = true;
+                opts_.fp8_idx_k = true;
+                flat_bytes = estimate_runtime_vram_bytes(cfg_, df_cfg_, opts_, false, 0);
+            }
+            if (flat_bytes > vram_budget) {
+                // Auto-enable Two-Tier Paged NVFP4 KV (Tier-1 VRAM hot ring + Tier-2 HugePage Host RAM)!
+                qsa_paged_active_ = true;
+                opts_.fp8_idx_k = true;
+                size_t base_no_kv = estimate_runtime_vram_bytes(cfg_, df_cfg_, opts_, true, 0);
+                int n_full = 0;
+                for (int l = 0; l < active_layers_; ++l) if (cfg_.is_full_attn(l)) ++n_full;
+                size_t bytes_per_grp = (size_t)std::max(1, n_full) * sizeof(NVFP4KVGroup);
+                size_t spare = (vram_budget > base_no_kv + 64ULL * 1024 * 1024)
+                                   ? (vram_budget - base_no_kv - 64ULL * 1024 * 1024)
+                                   : 0;
+                int fit_grps = (int)(spare / bytes_per_grp);
+                fit_grps = (fit_grps / 1024) * 1024;
+                qsa_hot_groups_ = std::min(total_groups, std::max(min_hot_groups, fit_grps));
+            }
+        }
+    }
+
     Qwen4Config alloc_cfg = cfg_;
     alloc_cfg.num_hidden_layers = active_layers_;
 
-    size_t slab_bytes = estimate_runtime_vram_bytes(cfg_, df_cfg_, opts_);
+    size_t slab_bytes = estimate_runtime_vram_bytes(cfg_, df_cfg_, opts_, qsa_paged_active_, qsa_hot_groups_);
     if (opts_.verbose) {
-        std::printf("[runner] Static cuMemMap VRAM slab: %.2f MiB (L=%d, seq=%d, lm=%s, mhc=%s, kv=%s, fp8tc=%d, df2=%s)\n",
-                    slab_bytes / 1048576.0, active_layers_, opts_.max_seq_len,
-                    opts_.fp8_lm_head ? "FP8" : "BF16",
-                    opts_.fp8_mhc ? "FP8" : "BF16",
-                    opts_.nvfp4_kv ? "NVFP4" : "BF16",
-                    opts_.fp8_tc_prefill ? 1 : 0,
-                    dflash2_enabled_ ? (opts_.dflash2_fp8 ? "FP8" : "BF16") : "off");
+        if (qsa_paged_active_) {
+            std::printf("[runner] Static cuMemMap VRAM slab: %.2f MiB (L=%d, seq=%d, lm=%s, mhc=%s, kv=NVFP4-2TIER[hot=%d tok + host=%.2f GiB], idx=%s, df2=%s)\n",
+                        slab_bytes / 1048576.0, active_layers_, opts_.max_seq_len,
+                        opts_.fp8_lm_head ? "FP8" : "BF16",
+                        opts_.fp8_mhc ? "FP8" : "BF16",
+                        qsa_hot_groups_ * 4,
+                        (double)total_groups * sizeof(NVFP4KVGroup) * 10.0 / (1024.0 * 1024.0 * 1024.0),
+                        opts_.fp8_idx_k ? "FP8" : "BF16",
+                        dflash2_enabled_ ? (opts_.dflash2_fp8 ? "FP8" : "BF16") : "off");
+        } else {
+            std::printf("[runner] Static cuMemMap VRAM slab: %.2f MiB (L=%d, seq=%d, lm=%s, mhc=%s, kv=%s, idx=%s, fp8tc=%d, df2=%s)\n",
+                        slab_bytes / 1048576.0, active_layers_, opts_.max_seq_len,
+                        opts_.fp8_lm_head ? "FP8" : "BF16",
+                        opts_.fp8_mhc ? "FP8" : "BF16",
+                        opts_.nvfp4_kv ? "NVFP4" : "BF16",
+                        opts_.fp8_idx_k ? "FP8" : "BF16",
+                        opts_.fp8_tc_prefill ? 1 : 0,
+                        dflash2_enabled_ ? (opts_.dflash2_fp8 ? "FP8" : "BF16") : "off");
+        }
         std::fflush(stdout);
     }
 
     slab_.init(slab_bytes, 0);
     CHECK_CUDA(cudaStreamCreate(&stream_));
+    CHECK_CUDA(cudaEventCreate(&ev_commit0_));
+    CHECK_CUDA(cudaEventCreate(&ev_commit1_));
 
     logits_rows_ = dflash2_enabled_ ? 8 : 1;
     CHECK_CUDA(cudaHostAlloc(&h_argmax_pinned_, logits_rows_ * sizeof(int32_t), cudaHostAllocDefault));
@@ -205,14 +279,25 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
     qsa_k_scales_.clear();
     qsa_v_caches_.clear();
     qsa_v_scales_.clear();
+    qsa_hot_rings_.clear();
+    qsa_host_kv_.clear();
     qsa_idx_k_caches_.clear();
+    qsa_idx_k_scales_.clear();
     qsa_idx_k_tails_.clear();
     df_k_rings_.clear();
     df_v_rings_.clear();
 
     for (int l = 0; l < active_layers_; ++l) {
         if (cfg_.is_full_attn(l)) {
-            if (opts_.nvfp4_kv) {
+            if (qsa_paged_active_) {
+                qsa_hot_rings_.push_back(slab_.alloc<NVFP4KVGroup>((size_t)qsa_hot_groups_));
+                qsa_host_kv_.emplace_back();
+                qsa_host_kv_.back().resize((size_t)total_groups); // MADV_HUGEPAGE zero-prefill!
+                qsa_k_caches_.push_back(nullptr);
+                qsa_k_scales_.push_back(nullptr);
+                qsa_v_caches_.push_back(nullptr);
+                qsa_v_scales_.push_back(nullptr);
+            } else if (opts_.nvfp4_kv) {
                 qsa_k_caches_.push_back(slab_.alloc<uint8_t>((size_t)opts_.max_seq_len * 2 * 128));
                 qsa_k_scales_.push_back(slab_.alloc<uint8_t>((size_t)opts_.max_seq_len * 2 * 16));
                 qsa_v_caches_.push_back(slab_.alloc<uint8_t>((size_t)opts_.max_seq_len * 2 * 128));
@@ -223,7 +308,13 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
                 qsa_v_caches_.push_back(slab_.alloc<__nv_bfloat16>((size_t)opts_.max_seq_len * 2 * 256));
                 qsa_v_scales_.push_back(nullptr);
             }
-            qsa_idx_k_caches_.push_back(slab_.alloc<__nv_bfloat16>((size_t)(opts_.max_seq_len / 4) * 128));
+            if (opts_.fp8_idx_k) {
+                qsa_idx_k_caches_.push_back(slab_.alloc<uint8_t>((size_t)total_groups * 128));
+                qsa_idx_k_scales_.push_back(slab_.alloc<float>((size_t)total_groups));
+            } else {
+                qsa_idx_k_caches_.push_back(slab_.alloc<__nv_bfloat16>((size_t)total_groups * 128));
+                qsa_idx_k_scales_.push_back(nullptr);
+            }
             qsa_idx_k_tails_.push_back(slab_.alloc<__nv_bfloat16>(4 * 128));
         } else {
             gdn_recurrent_states_.push_back(slab_.alloc<float>((size_t)32 * 128 * 128));
@@ -259,8 +350,17 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
     s_qsa_part_o_    = slab_.alloc<float>((size_t)QSA_MAX_SPLIT_M * 16 * QSA_DECODE_SPLITS * 256);
     s_gdn_a_         = slab_.alloc<float>(MC * 32);
     s_gdn_b_         = slab_.alloc<float>(MC * 32);
-    s_idx_scores_    = slab_.alloc<float>(MC * (opts_.max_seq_len / 4));
+    s_idx_scores_    = slab_.alloc<float>(std::min<size_t>(MC, QSA_IDX_SCORE_TILE) * (size_t)total_groups);
     s_sel_groups_    = slab_.alloc<int32_t>(MC * 512);
+    if (qsa_paged_active_) {
+        s_cold_stage_dev_ = slab_.alloc<NVFP4KVGroup>(QSA_MAX_COLD_GROUPS);
+        s_qsa_map_dev_    = slab_.alloc<int32_t>((size_t)QSA_MAX_SPLIT_M * 512);
+        CHECK_CUDA(cudaHostAlloc(&h_cold_stage_pin_, (size_t)QSA_MAX_COLD_GROUPS * sizeof(NVFP4KVGroup), cudaHostAllocDefault));
+        CHECK_CUDA(cudaHostAlloc(&h_qsa_sel_pin_,    (size_t)QSA_MAX_SPLIT_M * 512 * sizeof(int32_t), cudaHostAllocDefault));
+        CHECK_CUDA(cudaHostAlloc(&h_qsa_map_pin_,    (size_t)QSA_MAX_SPLIT_M * 512 * sizeof(int32_t), cudaHostAllocDefault));
+        h_cold_seen_.assign((size_t)total_groups, -1);
+        h_cold_list_.resize(QSA_MAX_COLD_GROUPS);
+    }
     s_router_logits_ = slab_.alloc<float>(MC * 256);
     s_topk_ids_      = slab_.alloc<int32_t>(MC * 8);
     s_topk_weights_  = slab_.alloc<float>(MC * 8);
@@ -316,7 +416,8 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
         d_gdn_dt_ptrs_    = slab_.alloc<const float*>(30);
         d_qsa_knorm_ptrs_ = slab_.alloc<const __nv_bfloat16*>(10);
         d_qsa_tail_ptrs_  = slab_.alloc<__nv_bfloat16*>(10);
-        d_qsa_cache_ptrs_ = slab_.alloc<__nv_bfloat16*>(10);
+        d_qsa_cache_ptrs_ = slab_.alloc<void*>(10);
+        d_qsa_scale_ptrs_ = opts_.fp8_idx_k ? slab_.alloc<float*>(10) : nullptr;
 
         if (opts_.dflash2_shortlist) {
             int sv = opts_.dflash2_shortlist_size;
@@ -359,6 +460,9 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
         CHECK_CUDA(cudaMemcpy(d_qsa_knorm_ptrs_, h_kn.data(),                  h_kn.size() * sizeof(void*), cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(d_qsa_tail_ptrs_,  qsa_idx_k_tails_.data(),      qsa_idx_k_tails_.size() * sizeof(void*), cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(d_qsa_cache_ptrs_, qsa_idx_k_caches_.data(),     qsa_idx_k_caches_.size() * sizeof(void*), cudaMemcpyHostToDevice));
+        if (d_qsa_scale_ptrs_) {
+            CHECK_CUDA(cudaMemcpy(d_qsa_scale_ptrs_, qsa_idx_k_scales_.data(), qsa_idx_k_scales_.size() * sizeof(void*), cudaMemcpyHostToDevice));
+        }
 
         // Build and L2-pin the 32 MiB Top-16K FP8 Vocab Shortlist (rows 0..shortlist_size-1)
         if (opts_.dflash2_shortlist) {
@@ -396,7 +500,13 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
 
 void Qwen4Runner::release() {
     if (decode_graph_exec_) { CHECK_CUDA(cudaGraphExecDestroy(decode_graph_exec_)); decode_graph_exec_ = nullptr; }
-    if (decode_graph_) { CHECK_CUDA(cudaGraphDestroy(decode_graph_)); decode_graph_ = nullptr; }
+    if (decode_graph_)      { CHECK_CUDA(cudaGraphDestroy(decode_graph_));          decode_graph_ = nullptr; }
+    if (draft_graph_exec_)  { CHECK_CUDA(cudaGraphExecDestroy(draft_graph_exec_));  draft_graph_exec_ = nullptr; }
+    if (draft_graph_)       { CHECK_CUDA(cudaGraphDestroy(draft_graph_));           draft_graph_ = nullptr; }
+    if (verify_graph_exec_) { CHECK_CUDA(cudaGraphExecDestroy(verify_graph_exec_)); verify_graph_exec_ = nullptr; }
+    if (verify_graph_)      { CHECK_CUDA(cudaGraphDestroy(verify_graph_));          verify_graph_ = nullptr; }
+    if (ev_commit0_)        { CHECK_CUDA(cudaEventDestroy(ev_commit0_));            ev_commit0_ = nullptr; }
+    if (ev_commit1_)        { CHECK_CUDA(cudaEventDestroy(ev_commit1_));            ev_commit1_ = nullptr; }
     if (shortlist_pinned_ && stream_) {
         cudaStreamAttrValue attr{};
         attr.accessPolicyWindow.num_bytes = 0;
@@ -405,12 +515,20 @@ void Qwen4Runner::release() {
         shortlist_pinned_ = false;
     }
     host_tables_.release();
-    if (h_argmax_pinned_) { CHECK_CUDA(cudaFreeHost(h_argmax_pinned_)); h_argmax_pinned_ = nullptr; }
-    if (h_samp_ids_)      { CHECK_CUDA(cudaFreeHost(h_samp_ids_));      h_samp_ids_ = nullptr; }
-    if (h_samp_vals_)     { CHECK_CUDA(cudaFreeHost(h_samp_vals_));     h_samp_vals_ = nullptr; }
-    if (h_df_cand_ids_)   { CHECK_CUDA(cudaFreeHost(h_df_cand_ids_));   h_df_cand_ids_ = nullptr; }
-    if (h_df_cand_vals_)  { CHECK_CUDA(cudaFreeHost(h_df_cand_vals_));  h_df_cand_vals_ = nullptr; }
-    if (h_df_sel_h_)      { CHECK_CUDA(cudaFreeHost(h_df_sel_h_));      h_df_sel_h_ = nullptr; }
+    if (h_argmax_pinned_)  { CHECK_CUDA(cudaFreeHost(h_argmax_pinned_));  h_argmax_pinned_ = nullptr; }
+    if (h_samp_ids_)       { CHECK_CUDA(cudaFreeHost(h_samp_ids_));       h_samp_ids_ = nullptr; }
+    if (h_samp_vals_)      { CHECK_CUDA(cudaFreeHost(h_samp_vals_));      h_samp_vals_ = nullptr; }
+    if (h_df_cand_ids_)    { CHECK_CUDA(cudaFreeHost(h_df_cand_ids_));    h_df_cand_ids_ = nullptr; }
+    if (h_df_cand_vals_)   { CHECK_CUDA(cudaFreeHost(h_df_cand_vals_));   h_df_cand_vals_ = nullptr; }
+    if (h_df_sel_h_)       { CHECK_CUDA(cudaFreeHost(h_df_sel_h_));       h_df_sel_h_ = nullptr; }
+    if (h_cold_stage_pin_) { CHECK_CUDA(cudaFreeHost(h_cold_stage_pin_)); h_cold_stage_pin_ = nullptr; }
+    if (h_qsa_sel_pin_)    { CHECK_CUDA(cudaFreeHost(h_qsa_sel_pin_));    h_qsa_sel_pin_ = nullptr; }
+    if (h_qsa_map_pin_)    { CHECK_CUDA(cudaFreeHost(h_qsa_map_pin_));    h_qsa_map_pin_ = nullptr; }
+    qsa_host_kv_.clear();
+    h_cold_seen_.clear();
+    h_cold_list_.clear();
+    qsa_paged_active_ = false;
+    qsa_hot_groups_ = 0;
     if (stream_) { CHECK_CUDA(cudaStreamDestroy(stream_)); stream_ = nullptr; }
     slab_.release();
 }
@@ -488,12 +606,29 @@ void Qwen4Runner::forward_chunk(
             __nv_bfloat16* sc_iq   = s_bank2_ + (size_t)M * 640;
             __nv_bfloat16* sc_ik   = sc_iq + (size_t)M * 512;
 
-            QSAKVBuffers kv{
-                opts_.nvfp4_kv,
-                qsa_k_caches_[full_idx], qsa_k_scales_[full_idx],
-                qsa_v_caches_[full_idx], qsa_v_scales_[full_idx],
-                qsa_idx_k_tails_[full_idx], qsa_idx_k_caches_[full_idx]
-            };
+            QSAKVBuffers kv{};
+            kv.is_nvfp4     = opts_.nvfp4_kv;
+            kv.k_w          = qsa_k_caches_[full_idx];
+            kv.k_s          = qsa_k_scales_[full_idx];
+            kv.v_w          = qsa_v_caches_[full_idx];
+            kv.v_s          = qsa_v_scales_[full_idx];
+            kv.idx_k_tail   = qsa_idx_k_tails_[full_idx];
+            kv.idx_k_cache  = qsa_idx_k_caches_[full_idx];
+            kv.idx_k_scales = qsa_idx_k_scales_[full_idx];
+            if (qsa_paged_active_) {
+                kv.is_paged       = true;
+                kv.hot_ring       = qsa_hot_rings_[full_idx];
+                kv.hot_groups     = qsa_hot_groups_;
+                kv.host_backing   = qsa_host_kv_[full_idx].data();
+                kv.cold_stage_dev = s_cold_stage_dev_;
+                kv.cold_stage_pin = h_cold_stage_pin_;
+                kv.max_cold_groups = QSA_MAX_COLD_GROUPS;
+                kv.h_sel_pin      = h_qsa_sel_pin_;
+                kv.h_map_pin      = h_qsa_map_pin_;
+                kv.d_map_groups   = s_qsa_map_dev_;
+                kv.h_cold_seen    = h_cold_seen_.data();
+                kv.h_cold_list    = h_cold_list_.data();
+            }
             __nv_bfloat16* save_idx = verify_readonly ? (s_ver_idx_raw_ + (size_t)full_idx * 8 * 128) : nullptr;
             launch_qsa_layer(
                 s_mixed_, lw.qsa, kv, s_block_out_,
@@ -567,10 +702,10 @@ void Qwen4Runner::forward_chunk(
         }
     }
 
-    if (d_pos_ptr) {
+    if (d_pos_ptr && !verify_readonly) {
         inc_pos_kernel<<<1, 1, 0, stream_>>>(d_pos_, 1);
         CHECK_CUDA(cudaGetLastError());
-    } else if (!verify_readonly) {
+    } else if (!d_pos_ptr && !verify_readonly) {
         pos_ += M;
         d_pos_dirty_ = true;
     }
@@ -620,6 +755,14 @@ void Qwen4Runner::forward_chunk(
     }
 }
 
+void Qwen4Runner::mirror_all_paged_kv(int pos_start, int n_tokens) {
+    if (!qsa_paged_active_ || n_tokens <= 0) return;
+    for (size_t i = 0; i < qsa_hot_rings_.size(); ++i) {
+        mirror_paged_kv_groups_to_host(
+            qsa_hot_rings_[i], qsa_hot_groups_, qsa_host_kv_[i].data(), pos_start, n_tokens, stream_);
+    }
+}
+
 void Qwen4Runner::build_and_launch_decode_graph(int64_t token_id) {
     if (d_pos_dirty_) {
         int32_t p = pos_;
@@ -630,13 +773,73 @@ void Qwen4Runner::build_and_launch_decode_graph(int64_t token_id) {
     host_tables_.gather_and_upload(&token_id, 1, s_embed_, want_ple ? s_ple_emb_ : nullptr, stream_);
 
     if (!decode_graph_exec_) {
-        CHECK_CUDA(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+        CHECK_CUDA(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
         forward_chunk(nullptr, 1, true, -1, nullptr, d_pos_, false, false, false);
         CHECK_CUDA(cudaStreamEndCapture(stream_, &decode_graph_));
         CHECK_CUDA(cudaGraphInstantiate(&decode_graph_exec_, decode_graph_, nullptr, nullptr, 0));
     }
     CHECK_CUDA(cudaGraphLaunch(decode_graph_exec_, stream_));
+    int pos_written = pos_;
     pos_ += 1;
+    if (qsa_paged_active_ && ((pos_written & 3) == 3)) {
+        mirror_all_paged_kv(pos_written, 1);
+    }
+}
+
+void Qwen4Runner::build_and_launch_draft_graph(const int64_t* blk_ids) {
+    if (d_pos_dirty_) {
+        int32_t p = pos_;
+        CHECK_CUDA(cudaMemcpyAsync(d_pos_, &p, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        d_pos_dirty_ = false;
+    }
+    host_tables_.gather_embed_only(blk_ids, 8, s_df_embed_, stream_);
+
+    if (!draft_graph_exec_) {
+        const int sv = opts_.dflash2_shortlist_size;
+        CHECK_CUDA(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+        launch_dflash2_draft_block(
+            s_df_embed_, dflash2_, df_k_rings_.data(), df_v_rings_.data(),
+            s_df_x_, s_df_xc_, s_df_coeff_, s_df_q_, s_df_k_, s_df_v_,
+            s_df_g_, s_df_u_, s_df_pred_h_, 0, stream_,
+            s_qsa_part_m_, s_qsa_part_l_, s_qsa_part_o_, d_pos_);
+        if (opts_.dflash2_shortlist) {
+            launch_lm_head_fp8_batch(s_df_pred_h_, d_shortlist_w_, d_shortlist_s_,
+                                     s_logits_, 7, sv, cfg_.hidden_size, stream_);
+            launch_topk_logits_batch(s_logits_, d_shortlist_map_, s_df_cand_ids_, s_df_cand_vals_,
+                                     7, sv, 16, stream_, s_df_tk_ids_, s_df_tk_vals_);
+        } else {
+            launch_lm_head_fp8_batch(s_df_pred_h_, weights_.lm_head_fp8_w, weights_.lm_head_fp8_scale,
+                                     s_logits_, 7, cfg_.vocab_size, cfg_.hidden_size, stream_);
+            launch_topk_logits_batch(s_logits_, nullptr, s_df_cand_ids_, s_df_cand_vals_,
+                                     7, cfg_.vocab_size, 16, stream_, s_df_tk_ids_, s_df_tk_vals_);
+        }
+        launch_gemm_bf16_f32out(s_df_pred_h_, dflash2_.selector_hidden_proj, s_df_sel_h_,
+                                7, df_cfg_.selector_rank, cfg_.hidden_size, stream_);
+        CHECK_CUDA(cudaMemcpyAsync(h_df_cand_ids_,  s_df_cand_ids_,  7 * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+        CHECK_CUDA(cudaMemcpyAsync(h_df_cand_vals_, s_df_cand_vals_, 7 * 16 * sizeof(float),   cudaMemcpyDeviceToHost, stream_));
+        CHECK_CUDA(cudaMemcpyAsync(h_df_sel_h_,     s_df_sel_h_,     7 * 256 * sizeof(float),  cudaMemcpyDeviceToHost, stream_));
+        CHECK_CUDA(cudaStreamEndCapture(stream_, &draft_graph_));
+        CHECK_CUDA(cudaGraphInstantiate(&draft_graph_exec_, draft_graph_, nullptr, nullptr, 0));
+    }
+    CHECK_CUDA(cudaGraphLaunch(draft_graph_exec_, stream_));
+}
+
+void Qwen4Runner::build_and_launch_verify_graph(const int64_t* blk_ids) {
+    if (d_pos_dirty_) {
+        int32_t p = pos_;
+        CHECK_CUDA(cudaMemcpyAsync(d_pos_, &p, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        d_pos_dirty_ = false;
+    }
+    bool want_ple = (!opts_.skip_engram && active_layers_ > cfg_.ple_layer_idx);
+    host_tables_.gather_and_upload(blk_ids, 8, s_embed_, want_ple ? s_ple_emb_ : nullptr, stream_, false);
+
+    if (!verify_graph_exec_) {
+        CHECK_CUDA(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+        forward_chunk(nullptr, 8, true, -1, nullptr, d_pos_, true, true, true);
+        CHECK_CUDA(cudaStreamEndCapture(stream_, &verify_graph_));
+        CHECK_CUDA(cudaGraphInstantiate(&verify_graph_exec_, verify_graph_, nullptr, nullptr, 0));
+    }
+    CHECK_CUDA(cudaGraphLaunch(verify_graph_exec_, stream_));
 }
 
 int32_t Qwen4Runner::forward_tokens(
@@ -646,8 +849,10 @@ int32_t Qwen4Runner::forward_tokens(
     int dump_layer,
     std::vector<float>* dump_out)
 {
-    if (opts_.use_cuda_graph && num_tokens == 1 && compute_logits && dump_layer < 0 &&
-        dump_out == nullptr && active_layers_ == cfg_.num_hidden_layers && !dflash2_enabled_) {
+    bool can_graph_m1 = opts_.use_cuda_graph && num_tokens == 1 && compute_logits && dump_layer < 0 &&
+                        dump_out == nullptr && active_layers_ == cfg_.num_hidden_layers && !dflash2_enabled_ &&
+                        (!qsa_paged_active_ || (pos_ >> 2) < qsa_hot_groups_);
+    if (can_graph_m1) {
         build_and_launch_decode_graph(tokens[0]);
         CHECK_CUDA(cudaStreamSynchronize(stream_));
         return *h_argmax_pinned_;
@@ -785,6 +990,16 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
     int64_t blk_ids[8];
     int64_t draft_7[7];
     const int sv = opts_.dflash2_shortlist_size;
+    bool commit_pending = false;
+
+    auto flush_pending_commit_timing = [&]() {
+        if (commit_pending) {
+            float cms = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&cms, ev_commit0_, ev_commit1_));
+            commit_ms_tot += (double)cms;
+            commit_pending = false;
+        }
+    };
 
     auto td0 = std::chrono::steady_clock::now();
     while (!aborted && (int)generated.size() < max_new_tokens) {
@@ -794,51 +1009,68 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
             int64_t tid = (int64_t)next_tok;
             forward_chunk(&tid, 1, true, -1, nullptr, nullptr, false, false, false);
             CHECK_CUDA(cudaStreamSynchronize(stream_));
+            flush_pending_commit_timing();
             next_tok = *h_argmax_pinned_;
             generated.push_back((int64_t)next_tok);
             if (on_token && !on_token((int64_t)next_tok)) aborted = true;
             continue;
         }
 
-        // --- A. DFlash2 parallel 7-token draft pass ---
+        // --- A. DFlash2 parallel 7-token draft pass (CUDA-Graph captured, pipelined behind async commit!) ---
         auto d0 = std::chrono::steady_clock::now();
         blk_ids[0] = (int64_t)next_tok;
         for (int k = 1; k < 8; ++k) blk_ids[k] = df_cfg_.mask_token_id;
-        host_tables_.gather_embed_only(blk_ids, 8, s_df_embed_, stream_);
 
-        launch_dflash2_draft_block(
-            s_df_embed_, dflash2_, df_k_rings_.data(), df_v_rings_.data(),
-            s_df_x_, s_df_xc_, s_df_coeff_, s_df_q_, s_df_k_, s_df_v_,
-            s_df_g_, s_df_u_, s_df_pred_h_, pos_, stream_,
-            s_qsa_part_m_, s_qsa_part_l_, s_qsa_part_o_);
-
-        if (opts_.dflash2_shortlist) {
-            launch_lm_head_fp8_batch(s_df_pred_h_, d_shortlist_w_, d_shortlist_s_,
-                                     s_logits_, 7, sv, cfg_.hidden_size, stream_);
-            launch_topk_logits_batch(s_logits_, d_shortlist_map_, s_df_cand_ids_, s_df_cand_vals_,
-                                     7, sv, 16, stream_, s_df_tk_ids_, s_df_tk_vals_);
+        if (opts_.use_cuda_graph && active_layers_ == cfg_.num_hidden_layers) {
+            build_and_launch_draft_graph(blk_ids);
         } else {
-            launch_lm_head_fp8_batch(s_df_pred_h_, weights_.lm_head_fp8_w, weights_.lm_head_fp8_scale,
-                                     s_logits_, 7, cfg_.vocab_size, cfg_.hidden_size, stream_);
-            launch_topk_logits_batch(s_logits_, nullptr, s_df_cand_ids_, s_df_cand_vals_,
-                                     7, cfg_.vocab_size, 16, stream_, s_df_tk_ids_, s_df_tk_vals_);
+            host_tables_.gather_embed_only(blk_ids, 8, s_df_embed_, stream_);
+            launch_dflash2_draft_block(
+                s_df_embed_, dflash2_, df_k_rings_.data(), df_v_rings_.data(),
+                s_df_x_, s_df_xc_, s_df_coeff_, s_df_q_, s_df_k_, s_df_v_,
+                s_df_g_, s_df_u_, s_df_pred_h_, pos_, stream_,
+                s_qsa_part_m_, s_qsa_part_l_, s_qsa_part_o_);
+            if (opts_.dflash2_shortlist) {
+                launch_lm_head_fp8_batch(s_df_pred_h_, d_shortlist_w_, d_shortlist_s_,
+                                         s_logits_, 7, sv, cfg_.hidden_size, stream_);
+                launch_topk_logits_batch(s_logits_, d_shortlist_map_, s_df_cand_ids_, s_df_cand_vals_,
+                                         7, sv, 16, stream_, s_df_tk_ids_, s_df_tk_vals_);
+            } else {
+                launch_lm_head_fp8_batch(s_df_pred_h_, weights_.lm_head_fp8_w, weights_.lm_head_fp8_scale,
+                                         s_logits_, 7, cfg_.vocab_size, cfg_.hidden_size, stream_);
+                launch_topk_logits_batch(s_logits_, nullptr, s_df_cand_ids_, s_df_cand_vals_,
+                                         7, cfg_.vocab_size, 16, stream_, s_df_tk_ids_, s_df_tk_vals_);
+            }
+            launch_gemm_bf16_f32out(s_df_pred_h_, dflash2_.selector_hidden_proj, s_df_sel_h_,
+                                    7, df_cfg_.selector_rank, cfg_.hidden_size, stream_);
+            CHECK_CUDA(cudaMemcpyAsync(h_df_cand_ids_,  s_df_cand_ids_,  7 * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+            CHECK_CUDA(cudaMemcpyAsync(h_df_cand_vals_, s_df_cand_vals_, 7 * 16 * sizeof(float),   cudaMemcpyDeviceToHost, stream_));
+            CHECK_CUDA(cudaMemcpyAsync(h_df_sel_h_,     s_df_sel_h_,     7 * 256 * sizeof(float),  cudaMemcpyDeviceToHost, stream_));
         }
-        launch_gemm_bf16_f32out(s_df_pred_h_, dflash2_.selector_hidden_proj, s_df_sel_h_,
-                                7, df_cfg_.selector_rank, cfg_.hidden_size, stream_);
-
-        CHECK_CUDA(cudaMemcpyAsync(h_df_cand_ids_,  s_df_cand_ids_,  7 * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-        CHECK_CUDA(cudaMemcpyAsync(h_df_cand_vals_, s_df_cand_vals_, 7 * 16 * sizeof(float),   cudaMemcpyDeviceToHost, stream_));
-        CHECK_CUDA(cudaMemcpyAsync(h_df_sel_h_,     s_df_sel_h_,     7 * 256 * sizeof(float),  cudaMemcpyDeviceToHost, stream_));
         CHECK_CUDA(cudaStreamSynchronize(stream_));
+        double prev_cms = 0.0;
+        if (commit_pending) {
+            float cms = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&cms, ev_commit0_, ev_commit1_));
+            prev_cms = (double)cms;
+            commit_ms_tot += prev_cms;
+            commit_pending = false;
+        }
 
         dflash2_selector_greedy_walk_cpu(dflash2_, (int64_t)next_tok, h_df_cand_ids_, h_df_cand_vals_, h_df_sel_h_, draft_7);
         for (int k = 0; k < 7; ++k) blk_ids[k + 1] = draft_7[k];
         auto d1 = std::chrono::steady_clock::now();
-        draft_ms_tot += std::chrono::duration<double, std::milli>(d1 - d0).count();
+        draft_ms_tot += std::max(0.0, std::chrono::duration<double, std::milli>(d1 - d0).count() - prev_cms);
 
-        // --- B. Target M=8 read-only verify pass (100% EXACT full-248K FP8 lm_head!) ---
+        // --- B. Target M=8 read-only verify pass (CUDA-Graph captured whenever within Tier-1 VRAM!) ---
         auto v0 = std::chrono::steady_clock::now();
-        forward_chunk(blk_ids, 8, true, -1, nullptr, nullptr, true, true, true);
+        bool can_graph_ver = opts_.use_cuda_graph && active_layers_ == cfg_.num_hidden_layers &&
+                             (!qsa_paged_active_ || ((pos_ + 7) >> 2) < qsa_hot_groups_);
+        if (can_graph_ver) {
+            build_and_launch_verify_graph(blk_ids);
+        } else {
+            forward_chunk(blk_ids, 8, true, -1, nullptr, nullptr, true, true, true);
+        }
         CHECK_CUDA(cudaStreamSynchronize(stream_));
         auto v1 = std::chrono::steady_clock::now();
         verify_ms_tot += std::chrono::duration<double, std::milli>(v1 - v0).count();
@@ -849,13 +1081,13 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
         }
         int32_t bonus_tok = h_argmax_pinned_[accepted - 1];
 
-        // --- C. Exact state commit for `accepted` tokens (1..8) ---
-        auto c0 = std::chrono::steady_clock::now();
+        // --- C. Exact state commit for `accepted` tokens (1..8) — ASYNC, zero sync bubble before next draft! ---
         int64_t p2, p1;
         host_tables_.get_prev_context(p2, p1);
         for (int i = 0; i < accepted; ++i) { p2 = p1; p1 = blk_ids[i]; }
         host_tables_.set_prev_context(p2, p1);
 
+        CHECK_CUDA(cudaEventRecord(ev_commit0_, stream_));
         launch_gdn_commit_batch(
             s_ver_gdn_pre_, s_ver_gdn_post_, s_ver_gdn_a_, s_ver_gdn_b_,
             d_gdn_conv_ptrs_, d_gdn_A_ptrs_, d_gdn_dt_ptrs_, d_gdn_state_ptrs_,
@@ -864,17 +1096,22 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
             launch_ple_conv_commit(s_ver_ple_gn_, ple_conv_state_, accepted, cfg_.hc_hidden_size(), stream_);
         }
         launch_qsa_idx_tail_commit_batch(
-            s_ver_idx_raw_, d_qsa_knorm_ptrs_, d_qsa_tail_ptrs_, d_qsa_cache_ptrs_,
+            s_ver_idx_raw_, d_qsa_knorm_ptrs_, d_qsa_tail_ptrs_, d_qsa_cache_ptrs_, d_qsa_scale_ptrs_,
             (int)qsa_idx_k_caches_.size(), accepted, 8, pos_,
             cfg_.rotary_dim(), cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
         launch_dflash2_materialize_ctx_kv(
             s_aux_hidden_, dflash2_, df_k_rings_.data(), df_v_rings_.data(),
             s_df_x_, s_df_k_, s_df_v_, accepted, pos_, stream_, opts_.fp8_tc_prefill);
-        CHECK_CUDA(cudaStreamSynchronize(stream_));
+        if (qsa_paged_active_) {
+            mirror_all_paged_kv(pos_, accepted);
+        }
+        if (!d_pos_dirty_) {
+            inc_pos_kernel<<<1, 1, 0, stream_>>>(d_pos_, accepted);
+            CHECK_CUDA(cudaGetLastError());
+        }
+        CHECK_CUDA(cudaEventRecord(ev_commit1_, stream_));
         pos_ += accepted;
-        d_pos_dirty_ = true;
-        auto c1 = std::chrono::steady_clock::now();
-        commit_ms_tot += std::chrono::duration<double, std::milli>(c1 - c0).count();
+        commit_pending = true;
 
         ++spec_steps;
         spec_accepted += accepted;
@@ -896,6 +1133,10 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
             next_tok = bonus_tok;
             if (on_token && !on_token((int64_t)bonus_tok)) aborted = true;
         }
+    }
+    if (commit_pending) {
+        CHECK_CUDA(cudaStreamSynchronize(stream_));
+        flush_pending_commit_timing();
     }
     auto td1 = std::chrono::steady_clock::now();
 
@@ -957,7 +1198,9 @@ std::vector<int64_t> Qwen4Runner::generate(
         if (pos_ >= opts_.max_seq_len) break;
 
         int64_t t_id = (int64_t)next_tok;
-        if (opts_.use_cuda_graph && active_layers_ == cfg_.num_hidden_layers) {
+        bool can_graph_m1 = opts_.use_cuda_graph && active_layers_ == cfg_.num_hidden_layers &&
+                            (!qsa_paged_active_ || (pos_ >> 2) < qsa_hot_groups_);
+        if (can_graph_m1) {
             build_and_launch_decode_graph(t_id);
         } else {
             forward_chunk(&t_id, 1, true, -1, nullptr, nullptr, false, false, false);

@@ -56,6 +56,8 @@ NB_MODULE(_l4_engine, m) {
         .def_rw("fp8_mhc", &l4::RunnerOptions::fp8_mhc)
         .def_rw("fp8_tc_prefill", &l4::RunnerOptions::fp8_tc_prefill)
         .def_rw("nvfp4_kv", &l4::RunnerOptions::nvfp4_kv)
+        .def_rw("fp8_idx_k", &l4::RunnerOptions::fp8_idx_k)
+        .def_rw("kv_vram_tokens", &l4::RunnerOptions::kv_vram_tokens)
         .def_rw("use_cuda_graph", &l4::RunnerOptions::use_cuda_graph)
         .def_rw("max_layers", &l4::RunnerOptions::max_layers)
         .def_rw("skip_engram", &l4::RunnerOptions::skip_engram)
@@ -115,6 +117,8 @@ NB_MODULE(_l4_engine, m) {
         .def("reset", &l4::Qwen4Runner::reset, nb::call_guard<nb::gil_scoped_release>())
         .def("current_pos", &l4::Qwen4Runner::current_pos)
         .def("has_dflash2", &l4::Qwen4Runner::has_dflash2)
+        .def("is_paged_kv", &l4::Qwen4Runner::is_paged_kv)
+        .def("paged_hot_tokens", &l4::Qwen4Runner::paged_hot_tokens)
         .def("vocab_size", [](const l4::Qwen4Runner& self) { return self.config().vocab_size; })
         .def("eos_token_id", [](const l4::Qwen4Runner& self) { return self.config().eos_token_id; })
         .def(

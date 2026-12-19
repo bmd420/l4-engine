@@ -17,15 +17,18 @@
 namespace l4 {
 
 struct MoEExpertTask;
+struct NVFP4KVGroup;
 
 struct RunnerOptions {
     int max_seq_len = 8192;
-    int max_prefill_chunk = 256;
+    int max_prefill_chunk = 512;
     bool fp8_lm_head = true;
     bool fp8_mhc = true;           // On-the-fly FP8 mHC (81 matrices: 648 -> 324 MiB, -1.24 ms/tok!)
     bool fp8_tc_prefill = true;    // Native sm_89 mma.sync.m16n8k32.f32.e4m3.e4m3.f32 prefill
     bool nvfp4_kv = false;         // Native NVFP4 block-16 QSA KV cache (3.56x smaller KV!)
-    bool use_cuda_graph = true;    // Capture entire 40-layer M=1 decode pass into 1 cudaGraphLaunch!
+    bool fp8_idx_k = true;         // Compact FP8 E4M3 per-group scaled QSA Indexer keys (330 MiB @ 1M ctx!)
+    int  kv_vram_tokens = 0;       // Two-Tier NVFP4 KV Tier-1 VRAM budget (0=auto: flat if fits, else 2-tier!)
+    bool use_cuda_graph = true;    // Capture M=1 decode, M=8 verify & M=8 draft into CUDA Graphs!
     int max_layers = -1;           // -1 = all 40 layers
     bool skip_engram = false;
     bool verbose = true;
@@ -112,6 +115,8 @@ public:
     const Qwen4Config& config() const { return cfg_; }
     const StaticVramSlab& slab() const { return slab_; }
     bool has_dflash2() const { return dflash2_enabled_; }
+    bool is_paged_kv() const { return qsa_paged_active_; }
+    int paged_hot_tokens() const { return qsa_hot_groups_ * 4; }
 
 private:
     void forward_chunk(
@@ -126,6 +131,9 @@ private:
         bool logits_all_rows = false);
 
     void build_and_launch_decode_graph(int64_t token_id);
+    void build_and_launch_draft_graph(const int64_t* blk_ids);
+    void build_and_launch_verify_graph(const int64_t* blk_ids);
+    void mirror_all_paged_kv(int pos_start, int n_tokens);
     std::vector<int64_t> generate_greedy_dflash2(
         const std::vector<int64_t>& prompt_ids,
         int max_new_tokens,
@@ -150,10 +158,16 @@ private:
     HostTableEngine host_tables_;
     cudaStream_t stream_ = nullptr;
 
-    // CUDA Graph for M=1 decode
+    // CUDA Graphs for M=1 decode, M=8 DFlash2 draft, and M=8 read-only verify
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
+    cudaGraph_t draft_graph_ = nullptr;
+    cudaGraphExec_t draft_graph_exec_ = nullptr;
+    cudaGraph_t verify_graph_ = nullptr;
+    cudaGraphExec_t verify_graph_exec_ = nullptr;
     int32_t* d_pos_ = nullptr;
+    cudaEvent_t ev_commit0_ = nullptr;
+    cudaEvent_t ev_commit1_ = nullptr;
 
     // Persistent sequence state buffers (all inside StaticVramSlab!)
     std::vector<float*> gdn_recurrent_states_;
@@ -163,12 +177,27 @@ private:
     std::vector<uint8_t*> qsa_k_scales_;
     std::vector<void*> qsa_v_caches_;
     std::vector<uint8_t*> qsa_v_scales_;
-    std::vector<__nv_bfloat16*> qsa_idx_k_caches_;
+    std::vector<void*> qsa_idx_k_caches_;
+    std::vector<float*> qsa_idx_k_scales_;
     std::vector<__nv_bfloat16*> qsa_idx_k_tails_;
     std::vector<__nv_bfloat16*> df_k_rings_;
     std::vector<__nv_bfloat16*> df_v_rings_;
     size_t state_region_offset_ = 0;
     size_t state_region_bytes_ = 0;
+
+    // Two-Tier 1M-Token Paged NVFP4 QSA KV pool (Tier-1 VRAM hot ring + Tier-2 HugePage Host RAM)
+    bool qsa_paged_active_ = false;
+    int qsa_hot_groups_ = 0;
+    static constexpr int QSA_MAX_COLD_GROUPS = 4096; // 8 x 512 worst-case verify (9.0 MiB shared!)
+    std::vector<NVFP4KVGroup*> qsa_hot_rings_;
+    std::vector<HostBuffer<NVFP4KVGroup>> qsa_host_kv_;
+    NVFP4KVGroup* s_cold_stage_dev_ = nullptr;
+    NVFP4KVGroup* h_cold_stage_pin_ = nullptr;
+    int32_t* h_qsa_sel_pin_ = nullptr;
+    int32_t* h_qsa_map_pin_ = nullptr;
+    int32_t* s_qsa_map_dev_ = nullptr;
+    std::vector<int32_t> h_cold_seen_;
+    std::vector<int32_t> h_cold_list_;
 
     // Static activation scratchpad
     __nv_bfloat16* s_embed_ = nullptr;
@@ -261,7 +290,8 @@ private:
     const float**   d_gdn_dt_ptrs_ = nullptr;
     const __nv_bfloat16** d_qsa_knorm_ptrs_ = nullptr;
     __nv_bfloat16** d_qsa_tail_ptrs_ = nullptr;
-    __nv_bfloat16** d_qsa_cache_ptrs_ = nullptr;
+    void**          d_qsa_cache_ptrs_ = nullptr;
+    float**         d_qsa_scale_ptrs_ = nullptr;
 };
 
 } // namespace l4

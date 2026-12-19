@@ -372,78 +372,136 @@ __global__ void nvfp4_moe_gate_up_silu_coal_kernel(
         const int exp_id = task.expert_id;
         const size_t exp_w_off = (size_t)exp_id * (2 * I) * (H >> 1);
         const size_t exp_s_off = (size_t)exp_id * (2 * I) * (H >> 4);
-        const uint64_t* wg_row = reinterpret_cast<const uint64_t*>(W_packed + exp_w_off + (size_t)t_row * (H >> 1));
-        const uint64_t* wu_row = reinterpret_cast<const uint64_t*>(W_packed + exp_w_off + (size_t)(t_row + I) * (H >> 1));
-        const uint8_t*  sg_row = W_scale + exp_s_off + (size_t)t_row * (H >> 4);
-        const uint8_t*  su_row = W_scale + exp_s_off + (size_t)(t_row + I) * (H >> 4);
+        const uint4* wg_v16 = reinterpret_cast<const uint4*>(W_packed + exp_w_off + (size_t)t_row * (H >> 1));
+        const uint4* wu_v16 = reinterpret_cast<const uint4*>(W_packed + exp_w_off + (size_t)(t_row + I) * (H >> 1));
+        const uint16_t* sg_v2 = reinterpret_cast<const uint16_t*>(W_scale + exp_s_off + (size_t)t_row * (H >> 4));
+        const uint16_t* su_v2 = reinterpret_cast<const uint16_t*>(W_scale + exp_s_off + (size_t)(t_row + I) * (H >> 4));
 
-        float ag[MAX_ME] = {}, au[MAX_ME] = {};
-
-        for (int b = lane_id; b < (H >> 4); b += 32) {
-            uint64_t wg64, wu64; uint32_t sg_u, su_u;
-            asm volatile("ld.global.L2::cache_hint.u64 %0, [%1], %2;\n" : "=l"(wg64) : "l"(wg_row + b), "l"(evict_pol));
-            asm volatile("ld.global.L2::cache_hint.u64 %0, [%1], %2;\n" : "=l"(wu64) : "l"(wu_row + b), "l"(evict_pol));
-            asm volatile("ld.global.L2::cache_hint.u8  %0, [%1], %2;\n" : "=r"(sg_u) : "l"(sg_row + b), "l"(evict_pol));
-            asm volatile("ld.global.L2::cache_hint.u8  %0, [%1], %2;\n" : "=r"(su_u) : "l"(su_row + b), "l"(evict_pol));
-
-            half2 hg[8], hu[8];
-            uint32_t lo = (uint32_t)wg64, hi = (uint32_t)(wg64 >> 32);
-            unpack_fp4x4_to_half2x2(lo & 0xFFFFu, hg[0], hg[1]);
-            unpack_fp4x4_to_half2x2(lo >> 16,     hg[2], hg[3]);
-            unpack_fp4x4_to_half2x2(hi & 0xFFFFu, hg[4], hg[5]);
-            unpack_fp4x4_to_half2x2(hi >> 16,     hg[6], hg[7]);
-            lo = (uint32_t)wu64; hi = (uint32_t)(wu64 >> 32);
-            unpack_fp4x4_to_half2x2(lo & 0xFFFFu, hu[0], hu[1]);
-            unpack_fp4x4_to_half2x2(lo >> 16,     hu[2], hu[3]);
-            unpack_fp4x4_to_half2x2(hi & 0xFFFFu, hu[4], hu[5]);
-            unpack_fp4x4_to_half2x2(hi >> 16,     hu[6], hu[7]);
-            float sg = fp8_e4m3_to_float((uint8_t)sg_u);
-            float su = fp8_e4m3_to_float((uint8_t)su_u);
-            float2 fg[8], fu[8];
+        if (M_e == 1) {
+            // Zero-spill register-only fast path (~86% of active experts at M=8) with 16B uint4 loads!
+            float ag0 = 0.0f, au0 = 0.0f;
             #pragma unroll
-            for (int j = 0; j < 8; ++j) { fg[j] = __half22float2(hg[j]); fu[j] = __half22float2(hu[j]); }
-
-            const int kb = b << 4;
-            for (int m = 0; m < M_e; ++m) {
-                const uint4 x0 = *reinterpret_cast<const uint4*>(smem_x + m * H + kb);
-                const uint4 x1 = *reinterpret_cast<const uint4*>(smem_x + m * H + kb + 8);
-                const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-                const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-                float bg = 0.0f, bu = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float2 xf = __bfloat1622float2(xp0[j]);
-                    bg += fg[j].x * xf.x + fg[j].y * xf.y;
-                    bu += fu[j].x * xf.x + fu[j].y * xf.y;
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float2 xf = __bfloat1622float2(xp1[j]);
-                    bg += fg[j + 4].x * xf.x + fg[j + 4].y * xf.y;
-                    bu += fu[j + 4].x * xf.x + fu[j + 4].y * xf.y;
-                }
-                ag[m] += bg * sg;
-                au[m] += bu * su;
+            for (int b2 = lane_id; b2 < (H >> 5); b2 += 32) {
+                uint4 wg, wu; uint32_t sg16, su16;
+                asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                             : "=r"(wg.x), "=r"(wg.y), "=r"(wg.z), "=r"(wg.w) : "l"(wg_v16 + b2), "l"(evict_pol));
+                asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                             : "=r"(wu.x), "=r"(wu.y), "=r"(wu.z), "=r"(wu.w) : "l"(wu_v16 + b2), "l"(evict_pol));
+                asm volatile("ld.global.L2::cache_hint.u16 %0, [%1], %2;\n" : "=r"(sg16) : "l"(sg_v2 + b2), "l"(evict_pol));
+                asm volatile("ld.global.L2::cache_hint.u16 %0, [%1], %2;\n" : "=r"(su16) : "l"(su_v2 + b2), "l"(evict_pol));
+                auto blk16 = [&](uint32_t wlo, uint32_t whi, const __nv_bfloat16* xp) -> float {
+                    half2 h[8];
+                    unpack_fp4x4_to_half2x2(wlo & 0xFFFFu, h[0], h[1]); unpack_fp4x4_to_half2x2(wlo >> 16, h[2], h[3]);
+                    unpack_fp4x4_to_half2x2(whi & 0xFFFFu, h[4], h[5]); unpack_fp4x4_to_half2x2(whi >> 16, h[6], h[7]);
+                    uint4 x0 = *reinterpret_cast<const uint4*>(xp), x1 = *reinterpret_cast<const uint4*>(xp + 8);
+                    const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                    const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) { float2 wf = __half22float2(h[j]), xf = __bfloat1622float2(p0[j]); s += wf.x * xf.x + wf.y * xf.y; }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) { float2 wf = __half22float2(h[j + 4]), xf = __bfloat1622float2(p1[j]); s += wf.x * xf.x + wf.y * xf.y; }
+                    return s;
+                };
+                const __nv_bfloat16* xbase = smem_x + (b2 << 5);
+                ag0 += blk16(wg.x, wg.y, xbase)      * fp8_e4m3_to_float((uint8_t)(sg16 & 0xFFu))
+                     + blk16(wg.z, wg.w, xbase + 16) * fp8_e4m3_to_float((uint8_t)(sg16 >> 8));
+                au0 += blk16(wu.x, wu.y, xbase)      * fp8_e4m3_to_float((uint8_t)(su16 & 0xFFu))
+                     + blk16(wu.z, wu.w, xbase + 16) * fp8_e4m3_to_float((uint8_t)(su16 >> 8));
             }
-        }
-
-        float s2g = W_scale2[exp_id * 2 + 0];
-        float s2u = W_scale2[exp_id * 2 + 1];
-        for (int m = 0; m < M_e; ++m) {
-            float g = ag[m], u = au[m];
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
-                g += __shfl_down_sync(0xffffffffu, g, off);
-                u += __shfl_down_sync(0xffffffffu, u, off);
+                ag0 += __shfl_down_sync(0xffffffffu, ag0, off);
+                au0 += __shfl_down_sync(0xffffffffu, au0, off);
             }
             if (lane_id == 0) {
-                float gv = g * s2g, uv = u * s2u;
-                inter_out[(size_t)(task.pair_offset + m) * I + t_row] = __float2bfloat16(silu_f32(gv) * uv);
+                float gv = ag0 * W_scale2[exp_id * 2 + 0];
+                float uv = au0 * W_scale2[exp_id * 2 + 1];
+                inter_out[(size_t)task.pair_offset * I + t_row] = __float2bfloat16(silu_f32(gv) * uv);
+            }
+        } else {
+            // Fully unrolled MAX_ME compile-time indexing -> 0 bytes local stack frame!
+            float ag[MAX_ME], au[MAX_ME];
+            #pragma unroll
+            for (int m = 0; m < MAX_ME; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+
+            const uint64_t* wg_row = reinterpret_cast<const uint64_t*>(wg_v16);
+            const uint64_t* wu_row = reinterpret_cast<const uint64_t*>(wu_v16);
+            const uint8_t*  sg_row = reinterpret_cast<const uint8_t*>(sg_v2);
+            const uint8_t*  su_row = reinterpret_cast<const uint8_t*>(su_v2);
+
+            for (int b = lane_id; b < (H >> 4); b += 32) {
+                uint64_t wg64, wu64; uint32_t sg_u, su_u;
+                asm volatile("ld.global.L2::cache_hint.u64 %0, [%1], %2;\n" : "=l"(wg64) : "l"(wg_row + b), "l"(evict_pol));
+                asm volatile("ld.global.L2::cache_hint.u64 %0, [%1], %2;\n" : "=l"(wu64) : "l"(wu_row + b), "l"(evict_pol));
+                asm volatile("ld.global.L2::cache_hint.u8  %0, [%1], %2;\n" : "=r"(sg_u) : "l"(sg_row + b), "l"(evict_pol));
+                asm volatile("ld.global.L2::cache_hint.u8  %0, [%1], %2;\n" : "=r"(su_u) : "l"(su_row + b), "l"(evict_pol));
+
+                half2 hg[8], hu[8];
+                uint32_t lo = (uint32_t)wg64, hi = (uint32_t)(wg64 >> 32);
+                unpack_fp4x4_to_half2x2(lo & 0xFFFFu, hg[0], hg[1]);
+                unpack_fp4x4_to_half2x2(lo >> 16,     hg[2], hg[3]);
+                unpack_fp4x4_to_half2x2(hi & 0xFFFFu, hg[4], hg[5]);
+                unpack_fp4x4_to_half2x2(hi >> 16,     hg[6], hg[7]);
+                lo = (uint32_t)wu64; hi = (uint32_t)(wu64 >> 32);
+                unpack_fp4x4_to_half2x2(lo & 0xFFFFu, hu[0], hu[1]);
+                unpack_fp4x4_to_half2x2(lo >> 16,     hu[2], hu[3]);
+                unpack_fp4x4_to_half2x2(hi & 0xFFFFu, hu[4], hu[5]);
+                unpack_fp4x4_to_half2x2(hi >> 16,     hu[6], hu[7]);
+                float sg = fp8_e4m3_to_float((uint8_t)sg_u);
+                float su = fp8_e4m3_to_float((uint8_t)su_u);
+                float2 fg[8], fu[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) { fg[j] = __half22float2(hg[j]); fu[j] = __half22float2(hu[j]); }
+
+                const int kb = b << 4;
+                #pragma unroll
+                for (int m = 0; m < MAX_ME; ++m) {
+                    if (m >= M_e) break;
+                    const uint4 x0 = *reinterpret_cast<const uint4*>(smem_x + m * H + kb);
+                    const uint4 x1 = *reinterpret_cast<const uint4*>(smem_x + m * H + kb + 8);
+                    const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                    const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                    float bg = 0.0f, bu = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 xf = __bfloat1622float2(xp0[j]);
+                        bg += fg[j].x * xf.x + fg[j].y * xf.y;
+                        bu += fu[j].x * xf.x + fu[j].y * xf.y;
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 xf = __bfloat1622float2(xp1[j]);
+                        bg += fg[j + 4].x * xf.x + fg[j + 4].y * xf.y;
+                        bu += fu[j + 4].x * xf.x + fu[j + 4].y * xf.y;
+                    }
+                    ag[m] += bg * sg;
+                    au[m] += bu * su;
+                }
+            }
+
+            float s2g = W_scale2[exp_id * 2 + 0];
+            float s2u = W_scale2[exp_id * 2 + 1];
+            #pragma unroll
+            for (int m = 0; m < MAX_ME; ++m) {
+                if (m >= M_e) break;
+                float g = ag[m], u = au[m];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    g += __shfl_down_sync(0xffffffffu, g, off);
+                    u += __shfl_down_sync(0xffffffffu, u, off);
+                }
+                if (lane_id == 0) {
+                    float gv = g * s2g, uv = u * s2u;
+                    inter_out[(size_t)(task.pair_offset + m) * I + t_row] = __float2bfloat16(silu_f32(gv) * uv);
+                }
             }
         }
     }
 }
 
+// Half-warp (16 lanes x uint4 = 256B = full I=512 row!) persistent NVFP4 down_proj for M=2..8!
+// Runs 174 CTAs (3 x 58 L4 SMs) with L2::evict_first -> 233.6 GB/s (beats MMA by -0.54 ms across 40 layers!).
 __global__ void nvfp4_moe_down_coal_kernel(
     const __nv_bfloat16* __restrict__ inter,      // [M * 8, 512] (sorted order)
     const uint8_t* __restrict__ W_packed,         // [256, 2048, 256]
@@ -455,28 +513,28 @@ __global__ void nvfp4_moe_down_coal_kernel(
     const float* __restrict__ sorted_weights,
     __nv_bfloat16* __restrict__ pair_down_out)    // [M * 8, 2048] (original pair order!)
 {
-    constexpr int WARPS = 8;
+    constexpr int ROWS = 16;
     constexpr int H = 2048;
     constexpr int I = 512;
     constexpr int MAX_ME = 8;
-    const int warp_id = threadIdx.x >> 5;
-    const int lane_id = threadIdx.x & 31;
+    const int sub_row = threadIdx.x >> 4;
+    const int lane16  = threadIdx.x & 15;
 
     uint64_t evict_pol;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
 
     const int num_tasks = *num_tasks_ptr;
-    const int tiles_per_task = H / WARPS; // 256
+    const int tiles_per_task = H / ROWS; // 128
     const int total_tiles = num_tasks * tiles_per_task;
 
-    __shared__ __nv_bfloat16 smem_in[MAX_ME * I]; // 8 KiB BF16!
+    __shared__ __nv_bfloat16 smem_in[MAX_ME * I]; // 8 KiB BF16
     __shared__ int s_pid[MAX_ME];
     __shared__ float s_rw[MAX_ME];
     int cached_task = -1;
 
     for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
         const int task_idx = tile / tiles_per_task;
-        const int row = (tile % tiles_per_task) * WARPS + warp_id;
+        const int row = (tile % tiles_per_task) * ROWS + sub_row;
         const MoEExpertTask task = tasks[task_idx];
         const int M_e = task.num_tokens;
         const int exp_id = task.expert_id;
@@ -497,42 +555,47 @@ __global__ void nvfp4_moe_down_coal_kernel(
 
         const size_t w_off = ((size_t)exp_id * H + row) * (I >> 1);
         const size_t s_off = ((size_t)exp_id * H + row) * (I >> 4);
-        uint64_t w64; uint32_t s_u;
-        asm volatile("ld.global.L2::cache_hint.u64 %0, [%1], %2;\n" : "=l"(w64) : "l"(reinterpret_cast<const uint64_t*>(W_packed + w_off) + lane_id), "l"(evict_pol));
-        asm volatile("ld.global.L2::cache_hint.u8  %0, [%1], %2;\n" : "=r"(s_u) : "l"(W_scale + s_off + lane_id), "l"(evict_pol));
+        uint4 wq; uint32_t s16;
+        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                     : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
+                     : "l"(reinterpret_cast<const uint4*>(W_packed + w_off) + lane16), "l"(evict_pol));
+        asm volatile("ld.global.L2::cache_hint.u16 %0, [%1], %2;\n"
+                     : "=r"(s16) : "l"(reinterpret_cast<const uint16_t*>(W_scale + s_off) + lane16), "l"(evict_pol));
 
-        half2 h[8];
-        uint32_t lo = (uint32_t)w64, hi = (uint32_t)(w64 >> 32);
-        unpack_fp4x4_to_half2x2(lo & 0xFFFFu, h[0], h[1]);
-        unpack_fp4x4_to_half2x2(lo >> 16,     h[2], h[3]);
-        unpack_fp4x4_to_half2x2(hi & 0xFFFFu, h[4], h[5]);
-        unpack_fp4x4_to_half2x2(hi >> 16,     h[6], h[7]);
-        float sc = fp8_e4m3_to_float((uint8_t)s_u);
-        float2 fw[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) fw[j] = __half22float2(h[j]);
+        float sc0 = fp8_e4m3_to_float((uint8_t)(s16 & 0xFFu));
+        float sc1 = fp8_e4m3_to_float((uint8_t)(s16 >> 8));
+        half2 h0[8], h1[8];
+        unpack_fp4x4_to_half2x2(wq.x & 0xFFFFu, h0[0], h0[1]); unpack_fp4x4_to_half2x2(wq.x >> 16, h0[2], h0[3]);
+        unpack_fp4x4_to_half2x2(wq.y & 0xFFFFu, h0[4], h0[5]); unpack_fp4x4_to_half2x2(wq.y >> 16, h0[6], h0[7]);
+        unpack_fp4x4_to_half2x2(wq.z & 0xFFFFu, h1[0], h1[1]); unpack_fp4x4_to_half2x2(wq.z >> 16, h1[2], h1[3]);
+        unpack_fp4x4_to_half2x2(wq.w & 0xFFFFu, h1[4], h1[5]); unpack_fp4x4_to_half2x2(wq.w >> 16, h1[6], h1[7]);
 
-        const int kb = lane_id << 4;
+        const int kb = lane16 << 5;
         for (int m = 0; m < M_e; ++m) {
-            const uint4 x0 = *reinterpret_cast<const uint4*>(smem_in + m * I + kb);
-            const uint4 x1 = *reinterpret_cast<const uint4*>(smem_in + m * I + kb + 8);
-            const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-            const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-            float dot = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 xf = __bfloat1622float2(xp0[j]);
-                dot += fw[j].x * xf.x + fw[j].y * xf.y;
+            const __nv_bfloat16* xp = smem_in + m * I + kb;
+            float d0 = 0.0f, d1 = 0.0f;
+            {
+                uint4 x0 = *reinterpret_cast<const uint4*>(xp), x1 = *reinterpret_cast<const uint4*>(xp + 8);
+                const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) { float2 wf = __half22float2(h0[j]), xf = __bfloat1622float2(p0[j]); d0 += wf.x * xf.x + wf.y * xf.y; }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) { float2 wf = __half22float2(h0[j + 4]), xf = __bfloat1622float2(p1[j]); d0 += wf.x * xf.x + wf.y * xf.y; }
             }
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 xf = __bfloat1622float2(xp1[j]);
-                dot += fw[j + 4].x * xf.x + fw[j + 4].y * xf.y;
+            {
+                uint4 x0 = *reinterpret_cast<const uint4*>(xp + 16), x1 = *reinterpret_cast<const uint4*>(xp + 24);
+                const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) { float2 wf = __half22float2(h1[j]), xf = __bfloat1622float2(p0[j]); d1 += wf.x * xf.x + wf.y * xf.y; }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) { float2 wf = __half22float2(h1[j + 4]), xf = __bfloat1622float2(p1[j]); d1 += wf.x * xf.x + wf.y * xf.y; }
             }
-            dot *= sc;
+            float dot = d0 * sc0 + d1 * sc1;
             #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
-            if (lane_id == 0) {
+            for (int off = 8; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off, 16);
+            if (lane16 == 0) {
                 pair_down_out[(size_t)s_pid[m] * H + row] = __float2bfloat16(dot * s_rw[m]);
             }
         }
@@ -803,11 +866,11 @@ inline void launch_moe_layer(
             scratch_tasks, scratch_num_tasks, scratch_sorted_toks, scratch_pair_inter);
         CHECK_CUDA(cudaGetLastError());
 
-        // Cold-L2 profile showed MMA down beats coal down by 1.08 ms across 40 layers (0.1465 vs 0.1736 ms)!
-        detail::nvfp4_mma_moe_prefill_kernel<false, true><<<L4_SM_COUNT * 2, 128, 0, stream>>>(
+        // Half-warp uint4 L2::evict_first down_coal (174 CTAs = 3x58 SMs): 233.6 GB/s (-0.54 ms vs MMA)!
+        detail::nvfp4_moe_down_coal_kernel<<<L4_SM_COUNT * 3, 256, 0, stream>>>(
             scratch_pair_inter, w.experts.down_w, w.experts.down_s, w.experts.down_s2,
-            scratch_tasks, scratch_num_tasks, scratch_sorted_toks, scratch_sorted_pairs, scratch_sorted_weights,
-            scratch_pair_down, 2048, 512);
+            scratch_tasks, scratch_num_tasks, scratch_sorted_pairs, scratch_sorted_weights,
+            scratch_pair_down);
         CHECK_CUDA(cudaGetLastError());
 
         int n_out = M * 2048;

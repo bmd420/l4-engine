@@ -299,7 +299,7 @@ inline void launch_gemm_bf16(
     float scale_out = 1.0f)
 {
     if (M <= 8 || N < 64) {
-        if (N <= 16 && K >= 1024 && (K % 8 == 0)) {
+        if (N <= 640 && K >= 1024 && (K % 8 == 0)) {
             if (M == 1) {
                 detail::bf16_gemv_coop_row_kernel<1, false><<<N, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
             } else if (M <= 8) {
@@ -344,7 +344,7 @@ inline void launch_gemm_bf16_f32out(
     float scale_out = 1.0f)
 {
     if (M <= 8 || N < 64) {
-        if (N <= 16 && K >= 1024 && (K % 8 == 0)) {
+        if (N <= 640 && K >= 1024 && (K % 8 == 0)) {
             if (M == 1) {
                 detail::bf16_gemv_coop_row_kernel<1, true><<<N, 256, 0, stream>>>(X, W, Y, M, N, K, scale_out);
             } else if (M <= 8) {

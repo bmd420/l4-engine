@@ -84,8 +84,91 @@ __global__ void fp8_b128_gemv_kernel(
     }
 }
 
-// Cooperative 1-row-per-CTA FP8 Block-128 GEMV for narrow-N, wide-K (e.g. mHC down [256x8192]).
-// Launches N CTAs (256 CTAs vs 32 CTAs on L4!) with 4 warps collaborating across K.
+// Persistent SMEM-cached FP8 Block-128 GEMV (M=2..8, K <= 2048) with L2::evict_first on W.
+// Caches X[M, K] BF16 (<= 32 KiB) once per CTA across 116 persistent CTAs (2 x 58 L4 SMs).
+template <int MAX_M>
+__global__ void fp8_b128_gemv_smem_evict_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ scale_inv,
+    __nv_bfloat16* __restrict__ Y,
+    int M, int N, int K, float scale_out)
+{
+    constexpr int WARPS = 8;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+
+    uint64_t evict_pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+
+    extern __shared__ __nv_bfloat16 smem_x[];
+    int tot_u4 = (M * K) >> 3;
+    for (int i = threadIdx.x; i < tot_u4; i += blockDim.x) {
+        reinterpret_cast<uint4*>(smem_x)[i] = reinterpret_cast<const uint4*>(X)[i];
+    }
+    __syncthreads();
+
+    const int k_blks = K >> 7;
+    const int k_vec16 = K >> 4;
+    const int total_tiles = (N + WARPS - 1) / WARPS;
+
+    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int row = tile * WARPS + warp_id;
+        if (row >= N) continue;
+        const float* s_row = scale_inv + (size_t)(row >> 7) * k_blks;
+        const uint4* w_v16 = reinterpret_cast<const uint4*>(W + (size_t)row * K);
+
+        float acc[MAX_M];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+        for (int k16 = lane_id; k16 < k_vec16; k16 += 32) {
+            const float sc = s_row[k16 >> 3];
+            uint4 wq;
+            asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                         : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
+                         : "l"(w_v16 + k16), "l"(evict_pol));
+            const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
+            float2 wf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wf[j] = __half22float2(fp8x2_e4m3_to_half2(w2[j]));
+
+            const int kb = k16 << 4;
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m >= M) break;
+                const uint4 x0 = *reinterpret_cast<const uint4*>(smem_x + (size_t)m * K + kb);
+                const uint4 x1 = *reinterpret_cast<const uint4*>(smem_x + (size_t)m * K + kb + 8);
+                const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                float blk_dot = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(xp0[j]);
+                    blk_dot += wf[j].x * xf.x + wf[j].y * xf.y;
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(xp1[j]);
+                    blk_dot += wf[j + 4].x * xf.x + wf[j + 4].y * xf.y;
+                }
+                acc[m] += blk_dot * sc;
+            }
+        }
+
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m >= M) break;
+            float v = acc[m];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane_id == 0) Y[(size_t)m * N + row] = __float2bfloat16(v * scale_out);
+        }
+    }
+}
+
+// Persistent 4-warp-per-row cooperative FP8 Block-128 GEMV with L2::evict_first on W.
+// Ideal for wide-K projections (e.g. out_proj/o_proj [2048x4096], df2 down [2048x6144], mHC down [256x8192]).
 template <int MAX_M>
 __global__ void fp8_b128_gemv_coop_row_kernel(
     const __nv_bfloat16* __restrict__ X,
@@ -95,70 +178,77 @@ __global__ void fp8_b128_gemv_coop_row_kernel(
     int M, int N, int K, float scale_out)
 {
     constexpr int WARPS = 4;
-    const int row = blockIdx.x;
-    if (row >= N) return;
     const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
 
+    uint64_t evict_pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+
     __shared__ float s_red[WARPS][MAX_M];
 
-    const int n_blk = row >> 7;
     const int k_blks = K >> 7;
-    const float* s_row = scale_inv + (size_t)n_blk * k_blks;
-    const uint4* w_v16 = reinterpret_cast<const uint4*>(W + (size_t)row * K);
-
-    float acc[MAX_M];
-    #pragma unroll
-    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
-
     const int k_vec16 = K >> 4;
-    for (int k16 = threadIdx.x; k16 < k_vec16; k16 += blockDim.x) {
-        const float sc = s_row[k16 >> 3];
-        const uint4 wq = w_v16[k16];
-        const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
+    for (int row = blockIdx.x; row < N; row += gridDim.x) {
+        const float* s_row = scale_inv + (size_t)(row >> 7) * k_blks;
+        const uint4* w_v16 = reinterpret_cast<const uint4*>(W + (size_t)row * K);
 
-        float2 wf[8];
+        float acc[MAX_M];
         #pragma unroll
-        for (int j = 0; j < 8; ++j) wf[j] = __half22float2(fp8x2_e4m3_to_half2(w2[j]));
+        for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+        for (int k16 = threadIdx.x; k16 < k_vec16; k16 += blockDim.x) {
+            const float sc = s_row[k16 >> 3];
+            uint4 wq;
+            asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                         : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
+                         : "l"(w_v16 + k16), "l"(evict_pol));
+            const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
+
+            float2 wf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wf[j] = __half22float2(fp8x2_e4m3_to_half2(w2[j]));
+
+            const int kb = k16 << 4;
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m >= M) break;
+                const uint4* x_ptr = reinterpret_cast<const uint4*>(X + (size_t)m * K + kb);
+                uint4 x0 = __ldg(x_ptr);
+                uint4 x1 = __ldg(x_ptr + 1);
+                const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                float blk_dot = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(xp0[j]);
+                    blk_dot += wf[j].x * xf.x + wf[j].y * xf.y;
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(xp1[j]);
+                    blk_dot += wf[j + 4].x * xf.x + wf[j + 4].y * xf.y;
+                }
+                acc[m] += blk_dot * sc;
+            }
+        }
 
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m >= M) break;
-            const uint4* x_ptr = reinterpret_cast<const uint4*>(X + (size_t)m * K + (k16 << 4));
-            uint4 x0 = x_ptr[0];
-            uint4 x1 = x_ptr[1];
-            const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-            const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-            float blk_dot = 0.0f;
+            float v = acc[m];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 xf = __bfloat1622float2(xp0[j]);
-                blk_dot += wf[j].x * xf.x + wf[j].y * xf.y;
-            }
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 xf = __bfloat1622float2(xp1[j]);
-                blk_dot += wf[j + 4].x * xf.x + wf[j + 4].y * xf.y;
-            }
-            acc[m] += blk_dot * sc;
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane_id == 0) s_red[warp_id][m] = v;
         }
-    }
-
-    #pragma unroll
-    for (int m = 0; m < MAX_M; ++m) {
-        if (m >= M) break;
-        float v = acc[m];
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-        if (lane_id == 0) s_red[warp_id][m] = v;
-    }
-    __syncthreads();
-    if (threadIdx.x < M) {
-        int m = threadIdx.x;
-        float sum = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < WARPS; ++w) sum += s_red[w][m];
-        Y[(size_t)m * N + row] = __float2bfloat16(sum * scale_out);
+        __syncthreads();
+        if (threadIdx.x < M) {
+            int m = threadIdx.x;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < WARPS; ++w) sum += s_red[w][m];
+            Y[(size_t)m * N + row] = __float2bfloat16(sum * scale_out);
+        }
+        __syncthreads();
     }
 }
 
@@ -497,10 +587,15 @@ inline void launch_gemm_fp8_b128(
             if (M == 1) detail::fp8_b128_gemv_k256_kernel<1><<<blocks, 256, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, scale_out);
             else if (M <= 4) detail::fp8_b128_gemv_k256_kernel<4><<<blocks, 256, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, scale_out);
             else detail::fp8_b128_gemv_k256_kernel<8><<<blocks, 256, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, scale_out);
-        } else if (W.N <= 512 && W.K >= 2048) {
-            if (M == 1) detail::fp8_b128_gemv_coop_row_kernel<1><<<W.N, 128, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
-            else if (M <= 4) detail::fp8_b128_gemv_coop_row_kernel<4><<<W.N, 128, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
-            else detail::fp8_b128_gemv_coop_row_kernel<8><<<W.N, 128, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+        } else if ((W.N <= 512 && W.K >= 2048) || (M > 1 && W.K >= 4096)) {
+            int grid_n = (W.N <= 512) ? W.N : (L4_SM_COUNT * 4);
+            if (M == 1) detail::fp8_b128_gemv_coop_row_kernel<1><<<grid_n, 128, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+            else if (M <= 4) detail::fp8_b128_gemv_coop_row_kernel<4><<<grid_n, 128, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+            else detail::fp8_b128_gemv_coop_row_kernel<8><<<grid_n, 128, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+        } else if (M > 1 && W.K <= 2048 && (W.K % 16 == 0)) {
+            size_t smem = (size_t)M * W.K * sizeof(__nv_bfloat16);
+            if (M <= 4) detail::fp8_b128_gemv_smem_evict_kernel<4><<<L4_SM_COUNT * 2, 256, smem, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+            else detail::fp8_b128_gemv_smem_evict_kernel<8><<<L4_SM_COUNT * 2, 256, smem, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
         } else {
             int blocks = (W.N + 7) / 8;
             if (M == 1) {

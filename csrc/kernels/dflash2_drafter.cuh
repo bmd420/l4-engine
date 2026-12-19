@@ -84,7 +84,8 @@ __global__ void dflash2_block_gqa_flash_stage1_kernel(
     float* __restrict__ part_m,               // [M, 16, num_splits]
     float* __restrict__ part_l,               // [M, 16, num_splits]
     float* __restrict__ part_o,               // [M, 16, num_splits, 128]
-    int pos_anchor, int window_size, int num_splits)
+    int pos_anchor, const int32_t* __restrict__ d_pos_ptr,
+    int window_size, int num_splits)
 {
     constexpr int D = 128;
     constexpr int KV_DIM = 2 * D;
@@ -97,9 +98,10 @@ __global__ void dflash2_block_gqa_flash_stage1_kernel(
     const int lane_id = threadIdx.x & 31; // 0..31 -> 4 dims/lane
     const int qh = kvh * 8 + warp_id;
 
-    const int my_pos = pos_anchor + m;
+    const int base_anchor = d_pos_ptr ? *d_pos_ptr : pos_anchor;
+    const int my_pos = base_anchor + m;
     const int ctx_start = max(0, my_pos - (window_size - 1));
-    const int ctx_len = max(0, pos_anchor - ctx_start);
+    const int ctx_len = max(0, base_anchor - ctx_start);
     const int blk_len = m + 1;
     const int total_att = ctx_len + blk_len;
 
@@ -227,7 +229,7 @@ __global__ void dflash2_block_gqa_kernel(
     const __nv_bfloat16* __restrict__ k_blk,  // [M, 2, 128]
     const __nv_bfloat16* __restrict__ v_blk,  // [M, 2, 128]
     __nv_bfloat16* __restrict__ out,          // [M, 16, 128]
-    int pos_anchor, int window_size)
+    int pos_anchor, const int32_t* __restrict__ d_pos_ptr, int window_size)
 {
     constexpr int D = 128;
     constexpr int KV_DIM = 2 * D;
@@ -256,9 +258,10 @@ __global__ void dflash2_block_gqa_kernel(
         m_max = nm;
     };
 
-    int my_pos = pos_anchor + m;
+    const int base_anchor = d_pos_ptr ? *d_pos_ptr : pos_anchor;
+    int my_pos = base_anchor + m;
     int ctx_start = max(0, my_pos - (window_size - 1));
-    for (int p = ctx_start; p < pos_anchor; ++p) {
+    for (int p = ctx_start; p < base_anchor; ++p) {
         int slot = p % window_size;
         size_t off = (size_t)slot * KV_DIM + kvh * D + d;
         step_kv(k_ring + off, v_ring + off);
@@ -352,7 +355,8 @@ inline void launch_dflash2_draft_block(
     cudaStream_t stream,
     float* sc_part_m = nullptr,       // [8 * 16 * 3]
     float* sc_part_l = nullptr,       // [8 * 16 * 3]
-    float* sc_part_o = nullptr)       // [8 * 16 * 3 * 128]
+    float* sc_part_o = nullptr,       // [8 * 16 * 3 * 128]
+    const int32_t* d_pos_ptr = nullptr)
 {
     const auto& c = D.cfg;
     const int M = c.block_size; // 8
@@ -386,20 +390,20 @@ inline void launch_dflash2_draft_block(
         detail::dflash2_linear(sc_x_conv, lw.v_proj_fp8, lw.v_proj_bf16, D.is_fp8, sc_v, M, 256, H, stream);
         launch_rmsnorm_1centered(sc_q, lw.q_norm, sc_q, M * 16, 128, c.rms_norm_eps, stream);
         launch_rmsnorm_1centered(sc_k, lw.k_norm, sc_k, M * 2,  128, c.rms_norm_eps, stream);
-        launch_partial_rope(sc_q, M, 16, 128, 128, pos_anchor, c.rope_theta, stream);
-        launch_partial_rope(sc_k, M,  2, 128, 128, pos_anchor, c.rope_theta, stream);
+        launch_partial_rope(sc_q, M, 16, 128, 128, pos_anchor, c.rope_theta, stream, 1, d_pos_ptr);
+        launch_partial_rope(sc_k, M,  2, 128, 128, pos_anchor, c.rope_theta, stream, 1, d_pos_ptr);
 
         if (sc_part_m && sc_part_l && sc_part_o) {
             detail::dflash2_block_gqa_flash_stage1_kernel<<<dim3(2, detail::DF_GQA_SPLITS, M), 256, 0, stream>>>(
                 sc_q, k_rings[l], v_rings[l], sc_k, sc_v,
-                sc_part_m, sc_part_l, sc_part_o, pos_anchor, c.sliding_window, detail::DF_GQA_SPLITS);
+                sc_part_m, sc_part_l, sc_part_o, pos_anchor, d_pos_ptr, c.sliding_window, detail::DF_GQA_SPLITS);
             CHECK_CUDA(cudaGetLastError());
             detail::dflash2_block_gqa_flash_stage2_kernel<<<dim3(16, M), 128, 0, stream>>>(
                 sc_part_m, sc_part_l, sc_part_o, sc_x_conv, detail::DF_GQA_SPLITS);
             CHECK_CUDA(cudaGetLastError());
         } else {
             detail::dflash2_block_gqa_kernel<<<dim3(16, M), 128, 0, stream>>>(
-                sc_q, k_rings[l], v_rings[l], sc_k, sc_v, sc_x_conv, pos_anchor, c.sliding_window);
+                sc_q, k_rings[l], v_rings[l], sc_k, sc_v, sc_x_conv, pos_anchor, d_pos_ptr, c.sliding_window);
             CHECK_CUDA(cudaGetLastError());
         }
 

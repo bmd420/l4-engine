@@ -298,3 +298,48 @@ Using a read-only L2 flush (earlier dirty-write flushes in `task-1178` inflated 
 | NVFP4 MoE `down` (`M=8`, 56 exp) | `mma=0.1551 ms` (`213.0 GB/s`, `×40=6.20`) | `v2_232=0.1515` (`218.0 GB/s`) | **`v2_174=0.1414 ms` (`233.6 GB/s`, `×40=5.66`)** |
 
 **Rejected in `task-1178` (`profile_m3b_ops.cu`, relative dirty-flush comparison only):** `m16_e4m3` lost to `gemv` on all 5 FP8 `M=8` shapes (`0.1330` vs `0.1203`, `0.0813` vs `0.0740`, `0.1089` vs `0.0894`, `0.1039` vs `0.0942`, `0.1800` vs `0.1409 ms`); fused MMA `gate_up` lost to `gu_coal` (`0.4206`/`0.4384` vs `0.3395 ms`); `m16_tc` `lm_head` lost to `cur` (`M=8: 2.3291` vs `2.2634 ms`; `M=7: 2.3205` vs `2.2538 ms`).
+
+### M3B-C: Verified Milestone 3B Build, Parity & Zero-Disk Live Speed (`2026-12-19`, Live Colab L4 `sm_89`)
+
+Fixed `HostBuffer::alloc` → `resize` in `qwen4_runner.cu` and `test_kernels.cu`, compiled cleanly with `nvcc 13.0.88` / `g++ 13.3.0` (`-arch=sm_89`, **0 warnings**). Zero-disk HTTP cold boot hit a new best of **`29.67s` (`1,377 MB/s`)** Qwen4 + **`2.79s`** DFlash2 = **`32.46s` total** (`+0.0 MiB` disk; Run 1 `32.44s + 2.98s`, Run 3 `31.11s + 2.21s`).
+
+- **Kernel Parity (`./build/test_kernels`, `task-1332`):** **40/40 PASS** (added 4 M3B checks):
+  - `qsa_2tier_paged+fp8_idx (cold spill)`: **`max_abs=0.0000e+00 | cos=1.00000000`**
+  - `nvfp4_moe full layer (M=8)`: `max_abs=7.2421e-07 | cos=0.99999723`
+  - `fp8_b128_smem_evict (M=8,1024x2048)`: `max_abs=9.7254e-04 | cos=0.99999863`
+  - `fp8_b128_coop4_evict (M=8,1024x4096)`: `max_abs=1.9100e-03 | cos=0.99999858`
+- **Full-Model Bit-Exact Greedy Parity (`task-1349`, `paris` / `dijkstra` / `math` / `pp2560`):**
+  - `Graphs ON vs OFF`: **`64/64`, `192/192`, `192/192`, `64/64` EXACT** (`100%` bit-identical!)
+  - `Flat 8K vs 2-Tier Cold Spill (hot=2048 tok)`: **`64/64`, `192/192`, `192/192`, `64/64` EXACT** (`100%` bit-identical across live 40-layer cold spillover!)
+
+**Live Zero-Disk Throughput (`DFlash2 FP8`, `--max-chunk 512`, `--nvfp4-kv`, FP8 idx keys, `M=8` draft/verify graphs + async commit):**
+
+| Run / Config | Slab / VRAM (`Used / Free`) | `paris` (`AL`) | `dijkstra` (`AL`) | `math` (`AL`) | `general` (`AL`) | `pp512_tg128` (`pp` / `tg`, `AL`) | `pp2048_tg64` (`pp` / `tg`, `AL`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 `E2` Reference (`chunk=256`, no graphs) | `20,151` / `20,380 / 2,183` | `70.06` (`3.00`) | `130.51` (`5.27`) | `110.69` (`4.47`) | `59.06` (`2.38`) | `—` / `194.79` (`8.00`) | `—` / `169.63` (`7.75`) |
+| **M3B Flat `8K` (`task-1340`, `m2_*`)** | **`20,068` / `20,294 / 2,269`** | `68.83` (`2.615`) | **`153.56`** (`+17.7%`, `5.514`) | **`120.28`** (`+8.7%`, `4.341`) | **`64.37`** (`+9.0%`, `2.317`) | **`1,513.31` / `214.63`** (`+10.2%`, `8.000`) | **`1,451.83` / `197.55`** (`+16.5%`, `8.000`) |
+| **M3B Auto 2-Tier `1M` (`1,048,576` tok)** | **`21,770` / `21,996 / 567`** | — | **`135.16`** (`127 tok`, `4.962`) | — | — | **`1,477.70` / `213.72`** (`8.000`) | — |
+
+- **vs `llama-server` (`b13492`, `M2-E`):** `m2_dijkstra` **`153.56` = `1.64×` MTP (`93.52`) / `1.85×` DFlash `Q8_0` (`83.18`)**; `m2_math` **`120.28` = `1.19×` MTP (`100.84`)**; `m2_pp512_tg128` **`214.63` = `1.73×` DFlash `Q8_0` (`124.11`)**.
+- **Apples-to-Apples vs `M3B-A` (`5f8890a`, `--max-chunk 512`, `fix_*` fixed IDs):** `fix_paris`: `136.86 tok/s` (`AL=4.769`, `draft=4.36 verify=28.78 commit=0.80 ms`); `fix_dijkstra`: `208.97 →` **`218.57 tok/s`** (`+4.6%`, `AL=7.462` identical, `draft=4.55→4.35 verify=29.76→28.29 commit=0.84 ms`); `fix_math`: `207.43 →` **`227.61 tok/s`** (`+9.7%`, `AL=7.680`, `draft=4.55→4.35 verify=30.01→28.26 commit=0.84 ms`); `fix_pp512_tg128`: `pp 1,418.27 →` **`1,493.06 tok/s`** (`+5.3%`), `verify 32.07 →` **`28.20 ms`** (`-12.1%`, `-3.87 ms/step`; `tg=198.38 tok/s` with `AL=6.842`, not directly comparable in `tg` to `AL=1.537`).
+
+### M3B-D: `M=8` Draft/Verify CUDA Graph Ablation (`task-1349`, Identical Greedy Outputs)
+
+| Mode (`max_seq=8192`, `chunk=512`, `nvfp4-kv`) | VRAM (`Used / Free`) | `paris` (`d / v / c ms`) | `dijkstra` (`d / v / c ms`) | `math` (`d / v / c ms`) | `pp2560` (`pp` / `v ms`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Graphs OFF (`--no-cuda-graph`) | `20,266 / 2,297 MiB` | `66.75` (`4.42 / 30.99 / 0.76`) | `148.14` (`4.48 / 31.43 / 0.80`) | `116.15` (`4.50 / 31.97 / 0.79`) | `1,383.86` / `35.57` |
+| **Graphs ON (default)** | `20,294 / 2,269 MiB` | **`68.08`** (`4.36 / 30.33 / 0.77`) | **`152.53`** (`4.40 / 30.44 / 0.81`) | **`118.99`** (`4.42 / 31.13 / 0.80`) | **`1,393.55` / `34.81`** |
+
+- **`M=8` Draft/Verify Graphs Win:** **`+2.0%`–`+3.0%`**, saving **`0.72–1.07 ms/step`** for `+28 MiB` VRAM with **100% bit-exact tokens**.
+
+### M3B-E: Two-Tier `NVFP4KVGroup` Cold KV Spill & Live `1M`-Token Context (`task-1340` & `task-1349`)
+
+| Config | Tier-1 Hot VRAM / Tier-2 Host | VRAM (`Used / Free`) | Prompt (`pp` tok/s) | Decode (`tg` tok/s, `AL`) | Step (`d / v / c ms`) |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| Flat `8K` (`task-1340`) | `8,192 tok` VRAM only | `20,294 / 2,269 MiB` | `pp2560`: `1,410.84` | `126.71` (`31 tok`, `6.167`) | `5.27 / 34.57 / 0.83` |
+| Forced 2-Tier `16K` (`task-1340`) | `hot=2,048 tok` + `0.09 GiB` Host | `20,260 / 2,303 MiB` | `pp2560`: `1,340.51` (`-5.0%`) | `138.64` (`31 tok`, `6.000`) | `4.72 / 34.65 / 0.89` |
+| Forced 2-Tier `16K` (`task-1340`) | `hot=2,048 tok` + `0.09 GiB` Host | `20,260 / 2,303 MiB` | `pp6144`: `1,033.81` (`3×` ring) | `88.60` (`31 tok`, `4.625`) | `4.52 / 37.79 / 0.85` |
+| Forced 2-Tier `8K` (`task-1349`, parity) | `hot=2,048 tok` + `0.04 GiB` Host | `20,270 / 2,293 MiB` | `pp2560`: `1,310.21` (`-6.0%` vs `1,393.55`) | `151.96` (`63 tok`, `6.700`) | `4.48 / 35.28 / 0.92` |
+| **Auto 2-Tier `1M` (`1,048,576` tok)** | **`hot=253,952 tok` + `5.62 GiB` Host** | **`21,996 / 567 MiB`** | `pp512`: **`1,477.70`** | **`213.72`** (`127 tok`, `8.000`) | `3.85 / 31.45 / 0.95` |
+
+- **Note:** `max_seq=1,048,576` auto-sized Tier-1 VRAM hot ring to `253,952` tokens (`63,488` groups) + `5.62 GiB` `MADV_HUGEPAGE` Host RAM + `330 MiB` FP8 indexer keys while leaving `567 MiB` VRAM headroom and preserving `97.7%–99.6%` of `8K` `pp512`/`tg128` speed!
