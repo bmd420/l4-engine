@@ -32,7 +32,7 @@ struct RunnerOptions {
     // Optional DFlash2 block-diffusion speculative decoding
     std::string dflash2_dir;
     bool dflash2_fp8 = true;       // Quantize DFlash2 dense backbone to FP8 (255 MiB vs 510 MiB!)
-    bool dflash2_shortlist = true; // Use 32 MiB L2-pinned Top-16K FP8 shortlist for draft lm_head
+    bool dflash2_shortlist = false;// Full 248K FP8 draft head by default; optional 32 MiB L2 shortlist
     int dflash2_shortlist_size = 16384;
     bool dflash2_tap_hc_mean = false; // false = attn_in_next [20,24,28,32,36]; true = mean(4 HC) post [19,23,27,31,35]
 };

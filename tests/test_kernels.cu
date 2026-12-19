@@ -657,6 +657,137 @@ void run_test_qsa_attention(Rng& rng) {
     }
     report_test("qsa_radix_sparse (budget=2, m=14)", compare_f32(ref_m14, got_m14), 0.99998, 1e-2);
 
+    // Part C: Long-context QSA speculative verify_readonly across slot==3 group boundaries (Bug 2 regression!)
+    // Prefix M_PRE=10 (pos 0..9, groups 0,1 complete, tail slots 0,1) + M_VER=8 (pos 10..17, crosses g=2 & g=3 with budget=2).
+    {
+        const int M_TOT = 18, M_PRE = 10, M_VER = 8, BUDGET = 2, MAX_S = 32;
+        std::vector<__nv_bfloat16> cq(M_TOT * 16 * 256), cg(M_TOT * 16 * 256);
+        std::vector<__nv_bfloat16> ck(M_TOT * 2 * 256), cv(M_TOT * 2 * 256);
+        std::vector<__nv_bfloat16> ciq(M_TOT * 4 * 128), cik_raw(M_TOT * 128), cik_nw(128);
+        for (auto& v : cq) v = rng.bf16(-0.5f, 0.5f);
+        for (auto& v : cg) v = rng.bf16(-1.5f, 1.5f);
+        for (auto& v : ck) v = rng.bf16(-0.5f, 0.5f);
+        for (auto& v : cv) v = rng.bf16(-0.5f, 0.5f);
+        for (auto& v : ciq) v = rng.bf16(-0.5f, 0.5f);
+        for (auto& v : cik_raw) v = rng.bf16(-0.5f, 0.5f);
+        for (auto& v : cik_nw) v = rng.bf16(-0.2f, 0.2f);
+        // Make group 2 (pos 8..11) and group 3 (pos 12..15) strongly align with queries at pos 11..17
+        // so failing to write idx_k_cache[2..3] during verify_readonly guarantees a selection mismatch!
+        for (int p = 8; p < 16; ++p) {
+            for (int d = 0; d < 128; ++d) cik_raw[p * 128 + d] = rng.bf16(0.4f, 0.9f);
+        }
+        for (int m = 10; m < M_TOT; ++m) {
+            for (int h = 0; h < 4; ++h)
+                for (int d = 0; d < 128; ++d) ciq[(m * 4 + h) * 128 + d] = rng.bf16(0.4f, 0.9f);
+        }
+
+        __nv_bfloat16 *dcq, *dcg, *dck, *dcv, *dciq, *dcik_raw, *dcik_nw;
+        __nv_bfloat16 *dtail_a, *dcache_a, *dtail_b, *dcache_b, *dsave_raw, *dout_a, *dout_b;
+        float* dsc; int32_t* dsl;
+        CHECK_CUDA(cudaMalloc(&dcq, cq.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dcg, cg.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dck, MAX_S * 512 * 2));
+        CHECK_CUDA(cudaMalloc(&dcv, MAX_S * 512 * 2));
+        CHECK_CUDA(cudaMalloc(&dciq, ciq.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dcik_raw, cik_raw.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dcik_nw, 128 * 2));
+        CHECK_CUDA(cudaMalloc(&dtail_a, 4 * 128 * 2));
+        CHECK_CUDA(cudaMalloc(&dcache_a, (MAX_S / 4) * 128 * 2));
+        CHECK_CUDA(cudaMalloc(&dtail_b, 4 * 128 * 2));
+        CHECK_CUDA(cudaMalloc(&dcache_b, (MAX_S / 4) * 128 * 2));
+        CHECK_CUDA(cudaMalloc(&dsave_raw, M_VER * 128 * 2));
+        CHECK_CUDA(cudaMalloc(&dout_a, M_VER * 16 * 256 * 2));
+        CHECK_CUDA(cudaMalloc(&dout_b, M_VER * 16 * 256 * 2));
+        CHECK_CUDA(cudaMalloc(&dsc, M_VER * (MAX_S / 4) * 4));
+        CHECK_CUDA(cudaMalloc(&dsl, M_VER * BUDGET * 4));
+
+        CHECK_CUDA(cudaMemcpy(dcq, cq.data(), cq.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dcg, cg.data(), cg.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dck, ck.data(), ck.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dcv, cv.data(), cv.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dciq, ciq.data(), ciq.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dcik_raw, cik_raw.data(), cik_raw.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dcik_nw, cik_nw.data(), 128 * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(dtail_a, 0, 4 * 128 * 2));
+        CHECK_CUDA(cudaMemset(dcache_a, 0, (MAX_S / 4) * 128 * 2));
+        CHECK_CUDA(cudaMemset(dtail_b, 0, 4 * 128 * 2));
+        CHECK_CUDA(cudaMemset(dcache_b, 0, (MAX_S / 4) * 128 * 2));
+
+        // Prefill M_PRE=10 identically into A and B
+        detail::update_indexer_compressed_k_kernel<<<1, 128>>>(
+            dcik_raw, dcik_nw, dtail_a, dcache_a, nullptr, M_PRE, 0, nullptr, 64, 10000000.0, 1e-6f, true);
+        detail::update_indexer_compressed_k_kernel<<<1, 128>>>(
+            dcik_raw, dcik_nw, dtail_b, dcache_b, nullptr, M_PRE, 0, nullptr, 64, 10000000.0, 1e-6f, true);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<uint16_t> tail_pre(4 * 128), tail_after_5_ref(4 * 128), tail_post_ver(4 * 128), tail_post_commit(4 * 128);
+        CHECK_CUDA(cudaMemcpy(tail_pre.data(), dtail_b, tail_pre.size() * 2, cudaMemcpyDeviceToHost));
+
+        // Path A: Sequential M=1 decode for pos = 10..17
+        for (int t = 0; t < M_VER; ++t) {
+            int p = M_PRE + t;
+            detail::update_indexer_compressed_k_kernel<<<1, 128>>>(
+                dcik_raw + p * 128, dcik_nw, dtail_a, dcache_a, nullptr, 1, p, nullptr, 64, 10000000.0, 1e-6f, true);
+            detail::indexer_score_and_select_radix_kernel<<<1, 256>>>(
+                dciq + p * 4 * 128, dcache_a, dsc, dsl, 1, p, nullptr, MAX_S / 4, BUDGET);
+            detail::qsa_flash_decode_stage1_kernel<false><<<dim3(2, 1, 1), 256>>>(
+                dcq + p * 16 * 256, dcg + p * 16 * 256, dck, nullptr, dcv, nullptr,
+                dsl, d_pm, d_pl, d_po, dout_a + t * 16 * 256, p, nullptr, BUDGET, 1);
+            if (t == 4) {
+                CHECK_CUDA(cudaDeviceSynchronize());
+                CHECK_CUDA(cudaMemcpy(tail_after_5_ref.data(), dtail_a, tail_after_5_ref.size() * 2, cudaMemcpyDeviceToHost));
+            }
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        // Path B: M=8 speculative verify_readonly=true + Split-K verify
+        detail::update_indexer_compressed_k_kernel<<<1, 128>>>(
+            dcik_raw + M_PRE * 128, dcik_nw, dtail_b, dcache_b, dsave_raw, M_VER, M_PRE, nullptr, 64, 10000000.0, 1e-6f, false);
+        detail::indexer_score_and_select_radix_kernel<<<M_VER, 256>>>(
+            dciq + M_PRE * 4 * 128, dcache_b, dsc, dsl, M_VER, M_PRE, nullptr, MAX_S / 4, BUDGET);
+        detail::qsa_flash_decode_stage1_kernel<false><<<dim3(2, QSA_VERIFY_SPLITS, M_VER), 256>>>(
+            dcq + M_PRE * 16 * 256, dcg + M_PRE * 16 * 256, dck, nullptr, dcv, nullptr,
+            dsl, d_pm, d_pl, d_po, dout_b, M_PRE, nullptr, BUDGET, QSA_VERIFY_SPLITS);
+        detail::qsa_flash_decode_stage2_kernel<<<dim3(16, M_VER), 256>>>(
+            d_pm, d_pl, d_po, dcg + M_PRE * 16 * 256, dout_b, QSA_VERIFY_SPLITS);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        CHECK_CUDA(cudaMemcpy(tail_post_ver.data(), dtail_b, tail_post_ver.size() * 2, cudaMemcpyDeviceToHost));
+        if (tail_post_ver != tail_pre) {
+            std::fprintf(stderr, "  [qsa_verify_readonly] FAIL: idx_k_tail mutated during verify_readonly!\n");
+            std::exit(1);
+        }
+
+        std::vector<__nv_bfloat16> h_out_a(M_VER * 16 * 256), h_out_b(M_VER * 16 * 256);
+        CHECK_CUDA(cudaMemcpy(h_out_a.data(), dout_a, h_out_a.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_out_b.data(), dout_b, h_out_b.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<float> ref_ver(h_out_a.size());
+        for (size_t i = 0; i < h_out_a.size(); ++i) ref_ver[i] = bf2f(h_out_a[i]);
+        report_test("qsa_verify_readonly (slot3>budget)", compare_bf16(ref_ver, h_out_b), 0.99998, 1e-2);
+
+        // Verify batched commit for n_accept=5 reproduces exact sequential tail!
+        const __nv_bfloat16** d_kn_p; __nv_bfloat16 **d_tl_p, **d_ca_p;
+        CHECK_CUDA(cudaMalloc(&d_kn_p, sizeof(void*)));
+        CHECK_CUDA(cudaMalloc(&d_tl_p, sizeof(void*)));
+        CHECK_CUDA(cudaMalloc(&d_ca_p, sizeof(void*)));
+        CHECK_CUDA(cudaMemcpy(d_kn_p, &dcik_nw, sizeof(void*), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_tl_p, &dtail_b, sizeof(void*), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_ca_p, &dcache_b, sizeof(void*), cudaMemcpyHostToDevice));
+        launch_qsa_idx_tail_commit_batch(dsave_raw, d_kn_p, d_tl_p, d_ca_p, 1, 5, M_VER, M_PRE, 64, 10000000.0f, 1e-6f, 0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_CUDA(cudaMemcpy(tail_post_commit.data(), dtail_b, tail_post_commit.size() * 2, cudaMemcpyDeviceToHost));
+        if (tail_post_commit != tail_after_5_ref) {
+            std::fprintf(stderr, "  [qsa_verify_readonly] FAIL: idx_k_tail mismatch after commit(n=5)!\n");
+            std::exit(1);
+        }
+
+        CHECK_CUDA(cudaFree(d_kn_p)); CHECK_CUDA(cudaFree(d_tl_p)); CHECK_CUDA(cudaFree(d_ca_p));
+        CHECK_CUDA(cudaFree(dcq)); CHECK_CUDA(cudaFree(dcg)); CHECK_CUDA(cudaFree(dck)); CHECK_CUDA(cudaFree(dcv));
+        CHECK_CUDA(cudaFree(dciq)); CHECK_CUDA(cudaFree(dcik_raw)); CHECK_CUDA(cudaFree(dcik_nw));
+        CHECK_CUDA(cudaFree(dtail_a)); CHECK_CUDA(cudaFree(dcache_a)); CHECK_CUDA(cudaFree(dtail_b)); CHECK_CUDA(cudaFree(dcache_b));
+        CHECK_CUDA(cudaFree(dsave_raw)); CHECK_CUDA(cudaFree(dout_a)); CHECK_CUDA(cudaFree(dout_b));
+        CHECK_CUDA(cudaFree(dsc)); CHECK_CUDA(cudaFree(dsl));
+    }
+
     CHECK_CUDA(cudaFree(d_pm)); CHECK_CUDA(cudaFree(d_pl)); CHECK_CUDA(cudaFree(d_po));
     CHECK_CUDA(cudaFree(d_kw4)); CHECK_CUDA(cudaFree(d_ks4)); CHECK_CUDA(cudaFree(d_vw4)); CHECK_CUDA(cudaFree(d_vs4));
 
@@ -1244,6 +1375,112 @@ void run_test_ngram_hashing() {
     if (!exact) std::exit(1);
 }
 
+__global__ void busy_delay_cycles_kernel(unsigned long long cycles, unsigned long long* sink) {
+    unsigned long long t0 = clock64();
+    while (clock64() - t0 < cycles) {}
+    if (threadIdx.x == 0 && blockIdx.x == 0) *sink = clock64();
+}
+
+void run_test_host_tables_async(Rng& rng) {
+    // Regression test for Bug 1: 6 back-to-back async prefill chunks + 4 gather_embed_only calls
+    // queued behind GPU delay kernels with ZERO host sync between chunks (verifies ping-pong event sync!).
+    const int V = 128, H = 2048, CHUNK = 16, NCHUNKS = 6;
+    Qwen4Config cfg;
+    cfg.vocab_size = V;
+    cfg.hidden_size = H;
+    cfg.eos_token_id = 0;
+
+    HostLookupTables tbl;
+    tbl.embed_tokens.resize((size_t)V * H);
+    for (int r = 0; r < V; ++r) {
+        for (int c = 0; c < H; ++c) {
+            tbl.embed_tokens[(size_t)r * H + c] = (uint16_t)(((r * 131 + c * 17) ^ 0x3C00) & 0x7FFF);
+        }
+    }
+    tbl.layer_multipliers[0] = 23703573157769LL;
+    tbl.layer_multipliers[1] = 20109073645365LL;
+    tbl.layer_multipliers[2] = 8052911324071LL;
+    int64_t primes[16] = {17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79};
+    int64_t off = 0;
+    for (int h = 0; h < 16; ++h) {
+        tbl.ngram_heads_vocab_sizes[h] = primes[h];
+        tbl.ngram_heads_offsets[h] = off;
+        off += primes[h];
+    }
+    tbl.rows_per_shard = off;
+    tbl.ngram_weight_scale = 0.25f;
+    tbl.ngram_shards.resize(1);
+    tbl.ngram_shards[0].resize((size_t)off * 128);
+    for (auto& b : tbl.ngram_shards[0]) b = rng.fp8_val();
+
+    HostTableEngine eng;
+    eng.init(&tbl, cfg, CHUNK);
+
+    std::vector<int64_t> all_toks(NCHUNKS * CHUNK);
+    for (int i = 0; i < NCHUNKS * CHUNK; ++i) all_toks[i] = 1 + (int64_t)(rng.next_u32() % (V - 1));
+
+    // Reference CPU expected outputs
+    HostTableEngine ref_eng;
+    ref_eng.init(&tbl, cfg, CHUNK);
+    std::vector<int64_t> all_ng(NCHUNKS * CHUNK * 16);
+    ref_eng.compute_ngram_ids(all_toks.data(), NCHUNKS * CHUNK, all_ng.data());
+    uint16_t lut[256];
+    for (int b = 0; b < 256; ++b) lut[b] = f32_to_bf16_bits_rne(fp8_e4m3_to_f32_host((uint8_t)b) * tbl.ngram_weight_scale);
+
+    std::vector<uint16_t> ref_emb((size_t)NCHUNKS * CHUNK * H), ref_ple((size_t)NCHUNKS * CHUNK * H);
+    for (int t = 0; t < NCHUNKS * CHUNK; ++t) {
+        std::memcpy(&ref_emb[(size_t)t * H], &tbl.embed_tokens[(size_t)all_toks[t] * H], (size_t)H * 2);
+        for (int h = 0; h < 16; ++h) {
+            int64_t r = all_ng[(size_t)t * 16 + h];
+            for (int d = 0; d < 128; ++d) {
+                ref_ple[(size_t)t * H + h * 128 + d] = lut[tbl.ngram_shards[0][(size_t)r * 128 + d]];
+            }
+        }
+    }
+
+    cudaStream_t st;
+    CHECK_CUDA(cudaStreamCreate(&st));
+    __nv_bfloat16 *d_emb, *d_ple, *d_emb_only;
+    unsigned long long* d_sink;
+    CHECK_CUDA(cudaMalloc(&d_emb, (size_t)NCHUNKS * CHUNK * H * 2));
+    CHECK_CUDA(cudaMalloc(&d_ple, (size_t)NCHUNKS * CHUNK * H * 2));
+    CHECK_CUDA(cudaMalloc(&d_emb_only, (size_t)4 * CHUNK * H * 2));
+    CHECK_CUDA(cudaMalloc(&d_sink, sizeof(unsigned long long)));
+
+    for (int c = 0; c < NCHUNKS; ++c) {
+        eng.gather_and_upload(all_toks.data() + c * CHUNK, CHUNK,
+                              d_emb + (size_t)c * CHUNK * H,
+                              d_ple + (size_t)c * CHUNK * H, st, true);
+        busy_delay_cycles_kernel<<<1, 1, 0, st>>>(8000000ULL, d_sink);
+        CHECK_CUDA(cudaGetLastError());
+    }
+    for (int c = 0; c < 4; ++c) {
+        eng.gather_embed_only(all_toks.data() + c * CHUNK, CHUNK,
+                              d_emb_only + (size_t)c * CHUNK * H, st);
+        busy_delay_cycles_kernel<<<1, 1, 0, st>>>(8000000ULL, d_sink);
+        CHECK_CUDA(cudaGetLastError());
+    }
+    CHECK_CUDA(cudaStreamSynchronize(st));
+
+    std::vector<uint16_t> got_emb(ref_emb.size()), got_ple(ref_ple.size()), got_eo((size_t)4 * CHUNK * H);
+    CHECK_CUDA(cudaMemcpy(got_emb.data(), d_emb, got_emb.size() * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_ple.data(), d_ple, got_ple.size() * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_eo.data(), d_emb_only, got_eo.size() * 2, cudaMemcpyDeviceToHost));
+
+    bool ok_emb = (got_emb == ref_emb);
+    bool ok_ple = (got_ple == ref_ple);
+    bool ok_eo  = std::equal(got_eo.begin(), got_eo.end(), ref_emb.begin());
+    bool ok = ok_emb && ok_ple && ok_eo;
+    std::printf("  [%-34s] async_6chunk_exact=%d (emb=%d ple=%d eo=%d) -> %s\n",
+                "host_tables_async_pingpong", ok ? 1 : 0, ok_emb ? 1 : 0, ok_ple ? 1 : 0, ok_eo ? 1 : 0,
+                ok ? "PASS" : "FAIL");
+    if (!ok) std::exit(1);
+
+    CHECK_CUDA(cudaFree(d_emb)); CHECK_CUDA(cudaFree(d_ple));
+    CHECK_CUDA(cudaFree(d_emb_only)); CHECK_CUDA(cudaFree(d_sink));
+    CHECK_CUDA(cudaStreamDestroy(st));
+}
+
 } // namespace
 
 int main() {
@@ -1265,6 +1502,7 @@ int main() {
     run_test_lm_head(rng);
     run_test_mhc(rng);
     run_test_ngram_hashing();
+    run_test_host_tables_async(rng);
     run_test_dflash2_ops(rng);
 
     std::printf("===================================================================\n");

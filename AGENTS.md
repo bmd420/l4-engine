@@ -17,7 +17,7 @@ This repository builds a razor-scoped, bare-metal C++20/CUDA inference engine en
 ## 3. Autonomous Google Colab CLI (`colab`) Etiquette
 - **Session hygiene:** Always pass explicit session names (e.g., `-s l4dev`). Run `colab sessions` before `colab new` so duplicate VMs are never leaked.
 - **Zero idle burn:** Prefer `colab run --gpu L4 <script.py>` for self-cleaning one-shot runs. When using a persistent session (`colab new -s l4dev --gpu L4`) for rapid edit-compile-profile loops, **always run `colab stop -s l4dev`** as soon as the burst finishes, and verify `colab sessions` shows 0 active assignments before handing back to the user.
-- **Non-interactive only:** Never run TTY-interactive commands (`colab repl`, bare `colab ssh`, `colab auth`, `colab drivemount`). Use `colab run`, `colab exec -s l4dev -f <script>`, `colab upload`, or `colab ssh -s l4dev -- <cmd>`.
+- **Non-interactive & hang-proof execution:** Never run TTY-interactive commands (`colab repl`, bare `colab ssh`, `colab auth`, `colab drivemount`), and never hold long-lived `colab exec` WebSockets open (Colab CLI hangs silently after `RuntimeError: Connection was lost.`). Always execute remote scripts through `python probes/colab_pack.py <session> <runner_py> [paths...]` (detached PID-1 launch + short-lived base64 log polling + Windows process-tree kill) and always set `NotificationTimeoutSeconds` on long `run_command` calls.
 - **Minimize download churn:** Use synthetic tensors or HF HTTP Range single-layer slices for kernel unit tests; reserve full 18–44 GiB checkpoint downloads for end-to-end parity and baseline benchmarks.
 - **Secrets:** Never commit, hardcode, or print `HF_TOKEN`, OAuth files, or local Colab CLI state.
 

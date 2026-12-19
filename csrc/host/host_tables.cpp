@@ -23,19 +23,32 @@ void HostTableEngine::init(const HostLookupTables* tables, const Qwen4Config& cf
     }
 
     size_t buf_bytes = (size_t)max_batch_ * cfg_.hidden_size * sizeof(uint16_t);
-    CHECK_CUDA(cudaHostAlloc(&h_embed_pinned_, buf_bytes, cudaHostAllocDefault));
-    CHECK_CUDA(cudaHostAlloc(&h_ple_pinned_,   buf_bytes, cudaHostAllocDefault));
+    for (int s = 0; s < 2; ++s) {
+        CHECK_CUDA(cudaHostAlloc(&h_embed_pinned_[s], buf_bytes, cudaHostAllocDefault));
+        CHECK_CUDA(cudaHostAlloc(&h_ple_pinned_[s],   buf_bytes, cudaHostAllocDefault));
+        CHECK_CUDA(cudaEventCreateWithFlags(&htod_done_[s], cudaEventDisableTiming));
+    }
+    ping_ = 0;
+    ngram_ids_buf_.resize((size_t)max_batch_ * 16);
 }
 
 void HostTableEngine::release() {
-    if (h_embed_pinned_) {
-        CHECK_CUDA(cudaFreeHost(h_embed_pinned_));
-        h_embed_pinned_ = nullptr;
+    for (int s = 0; s < 2; ++s) {
+        if (htod_done_[s]) {
+            CHECK_CUDA(cudaEventDestroy(htod_done_[s]));
+            htod_done_[s] = nullptr;
+        }
+        if (h_embed_pinned_[s]) {
+            CHECK_CUDA(cudaFreeHost(h_embed_pinned_[s]));
+            h_embed_pinned_[s] = nullptr;
+        }
+        if (h_ple_pinned_[s]) {
+            CHECK_CUDA(cudaFreeHost(h_ple_pinned_[s]));
+            h_ple_pinned_[s] = nullptr;
+        }
     }
-    if (h_ple_pinned_) {
-        CHECK_CUDA(cudaFreeHost(h_ple_pinned_));
-        h_ple_pinned_ = nullptr;
-    }
+    ping_ = 0;
+    ngram_ids_buf_.clear();
 }
 
 void HostTableEngine::reset_sequence() {
@@ -86,6 +99,10 @@ void HostTableEngine::gather_and_upload(
         std::exit(1);
     }
 
+    const int slot = ping_;
+    ping_ ^= 1;
+    CHECK_CUDA(cudaEventSynchronize(htod_done_[slot]));
+
     const int64_t saved_p2 = prev2_, saved_p1 = prev1_;
     const int H = cfg_.hidden_size;
     // 1. Gather untied BF16 embed_tokens rows (4 KiB / token)
@@ -96,24 +113,23 @@ void HostTableEngine::gather_and_upload(
                          (long long)tid, cfg_.vocab_size);
             std::exit(1);
         }
-        std::memcpy(h_embed_pinned_ + (size_t)t * H,
+        std::memcpy(h_embed_pinned_[slot] + (size_t)t * H,
                     tables_->embed_tokens.data() + (size_t)tid * H,
                     (size_t)H * sizeof(uint16_t));
     }
 
     const size_t xfer_bytes = (size_t)num_tokens * H * sizeof(uint16_t);
-    CHECK_CUDA(cudaMemcpyAsync(d_embed_out, h_embed_pinned_, xfer_bytes, cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_embed_out, h_embed_pinned_[slot], xfer_bytes, cudaMemcpyHostToDevice, stream));
 
     // 2. Gather 16-head F8_E4M3 PLE / Engram rows (2 KiB / token read, LUT dequant -> 4 KiB BF16)
     if (d_ple_emb_out != nullptr && !tables_->ngram_shards.empty()) {
-        std::vector<int64_t> ids((size_t)num_tokens * 16);
-        compute_ngram_ids(token_ids, num_tokens, ids.data());
+        compute_ngram_ids(token_ids, num_tokens, ngram_ids_buf_.data());
 
         const int64_t rps = tables_->rows_per_shard;
         const int head_dim = cfg_.ngram_head_dim(); // 128
         for (int t = 0; t < num_tokens; ++t) {
-            uint16_t* dst_tok = h_ple_pinned_ + (size_t)t * H;
-            const int64_t* tid16 = ids.data() + (size_t)t * 16;
+            uint16_t* dst_tok = h_ple_pinned_[slot] + (size_t)t * H;
+            const int64_t* tid16 = ngram_ids_buf_.data() + (size_t)t * 16;
             for (int h = 0; h < 16; ++h) {
                 int64_t g_row = tid16[h];
                 int64_t sh = g_row / rps;
@@ -125,8 +141,9 @@ void HostTableEngine::gather_and_upload(
                 }
             }
         }
-        CHECK_CUDA(cudaMemcpyAsync(d_ple_emb_out, h_ple_pinned_, xfer_bytes, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_ple_emb_out, h_ple_pinned_[slot], xfer_bytes, cudaMemcpyHostToDevice, stream));
     }
+    CHECK_CUDA(cudaEventRecord(htod_done_[slot], stream));
     if (!advance_state) {
         prev2_ = saved_p2;
         prev1_ = saved_p1;
@@ -134,15 +151,30 @@ void HostTableEngine::gather_and_upload(
 }
 
 void HostTableEngine::gather_embed_only(const int64_t* token_ids, int num_tokens, __nv_bfloat16* d_embed_out, cudaStream_t stream) {
+    if (num_tokens <= 0 || num_tokens > max_batch_) {
+        std::fprintf(stderr, "[l4-engine] HostTableEngine::gather_embed_only num_tokens=%d out of range [1, %d]\n",
+                     num_tokens, max_batch_);
+        std::exit(1);
+    }
+    const int slot = ping_;
+    ping_ ^= 1;
+    CHECK_CUDA(cudaEventSynchronize(htod_done_[slot]));
+
     const int H = cfg_.hidden_size;
     for (int t = 0; t < num_tokens; ++t) {
         int64_t tid = token_ids[t];
-        std::memcpy(h_embed_pinned_ + (size_t)t * H,
+        if (tid < 0 || tid >= cfg_.vocab_size) {
+            std::fprintf(stderr, "[l4-engine] Token ID %lld out of vocab [0, %d)\n",
+                         (long long)tid, cfg_.vocab_size);
+            std::exit(1);
+        }
+        std::memcpy(h_embed_pinned_[slot] + (size_t)t * H,
                     tables_->embed_tokens.data() + (size_t)tid * H,
                     (size_t)H * sizeof(uint16_t));
     }
-    CHECK_CUDA(cudaMemcpyAsync(d_embed_out, h_embed_pinned_, (size_t)num_tokens * H * sizeof(uint16_t),
+    CHECK_CUDA(cudaMemcpyAsync(d_embed_out, h_embed_pinned_[slot], (size_t)num_tokens * H * sizeof(uint16_t),
                                cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaEventRecord(htod_done_[slot], stream));
 }
 
 } // namespace l4

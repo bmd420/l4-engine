@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2-dir" && i + 1 < argc) opts.dflash2_dir = argv[++i];
         else if (a == "--bf16-dflash2") opts.dflash2_fp8 = false;
         else if (a == "--dflash2-full-head") opts.dflash2_shortlist = false;
+        else if (a == "--dflash2-shortlist") opts.dflash2_shortlist = true;
         else if (a == "--dflash2-shortlist-size" && i + 1 < argc) opts.dflash2_shortlist_size = std::atoi(argv[++i]);
         else if (a == "--dflash2-tap-mean") opts.dflash2_tap_hc_mean = true;
         else if (a == "--skip-engram") opts.skip_engram = true;

@@ -118,7 +118,9 @@ __global__ void store_qsa_kv_kernel(
 }
 
 // Update QSA Indexer compressed key cache [max_groups, 128] with mean->norm->rope(group_start).
-// If `verify_readonly`, writes into `save_raw [M, 128]` and leaves `idx_k_tail` / `idx_k_cache` untouched!
+// If `verify_readonly` (write_state=false), writes into `save_raw [M, 128]` and keeps `idx_k_tail`
+// untouched while still materializing newly completed groups (g >= base_pos>>2) into `idx_k_cache`
+// so long-context radix top-K verification (pos >= 2048) matches M=1 decode identically.
 __global__ void update_indexer_compressed_k_kernel(
     const __nv_bfloat16* __restrict__ idx_k_raw,
     const __nv_bfloat16* __restrict__ k_norm_w,
@@ -151,7 +153,7 @@ __global__ void update_indexer_compressed_k_kernel(
         if (write_state) idx_k_tail[slot * D + d] = raw_v;
         __syncthreads();
 
-        if (slot == 3 && write_state) {
+        if (slot == 3) {
             const int g = pos >> 2;
             float mean_v = 0.25f * (s_tail_tmp[0][d] + s_tail_tmp[1][d] + s_tail_tmp[2][d] + s_tail_tmp[3][d]);
             float mv_bf = __bfloat162float(__float2bfloat16(mean_v));

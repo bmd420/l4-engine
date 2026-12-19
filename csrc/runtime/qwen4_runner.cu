@@ -156,6 +156,15 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
         std::fprintf(stderr, "[runner] DFlash2 requires FP8 lm_head for batched M=8 verify; forcing fp8_lm_head=true\n");
         opts_.fp8_lm_head = true;
     }
+    const int min_chunk = dflash2_enabled_ ? 8 : 1;
+    if (opts_.max_prefill_chunk < min_chunk) {
+        std::fprintf(stderr, "[runner] Clamping max_prefill_chunk from %d to %d\n",
+                     opts_.max_prefill_chunk, min_chunk);
+        opts_.max_prefill_chunk = min_chunk;
+    }
+    if (opts_.dflash2_shortlist) {
+        opts_.dflash2_shortlist_size = std::max(1, std::min(opts_.dflash2_shortlist_size, cfg_.vocab_size));
+    }
 
     Qwen4Config alloc_cfg = cfg_;
     alloc_cfg.num_hidden_layers = active_layers_;
@@ -503,18 +512,6 @@ void Qwen4Runner::forward_chunk(
 
         launch_hc_inject(s_hyper_, s_block_out_, s_inject_w_, M, cfg_.hidden_size, cfg_.hc_count, stream_);
 
-        // Optional A/B tap: mean across 4 HC streams right after decoder layers [19, 23, 27, 31, 35]
-        if (capture_aux && dflash2_enabled_ && opts_.dflash2_tap_hc_mean) {
-            for (int s = 0; s < df_cfg_.num_target_layers; ++s) {
-                if (l == df_cfg_.target_layer_ids[s] - 1) {
-                    copy_aux_hc_mean_kernel<<<(M * 2048 + 255) / 256, 256, 0, stream_>>>(
-                        s_hyper_, s_aux_hidden_, M, s, 2048, cfg_.hc_count, df_cfg_.num_target_layers);
-                    CHECK_CUDA(cudaGetLastError());
-                    break;
-                }
-            }
-        }
-
         launch_hc_mix(
             s_hyper_, lw.mlp_hc, s_mixed_, s_inject_w_,
             s_bank0_, s_bank2_, s_bank1_,
@@ -715,6 +712,7 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
     auto td0 = std::chrono::steady_clock::now();
     while ((int)generated.size() < max_new_tokens) {
         if (stop_on_eos && next_tok == cfg_.eos_token_id) break;
+        if (pos_ >= opts_.max_seq_len) break;
         if (pos_ + 8 > opts_.max_seq_len || (max_new_tokens - (int)generated.size()) <= 1) {
             int64_t tid = (int64_t)next_tok;
             forward_chunk(&tid, 1, true, -1, nullptr, nullptr, false, false, false);
@@ -869,6 +867,7 @@ std::vector<int64_t> Qwen4Runner::generate_greedy(
     auto td0 = std::chrono::steady_clock::now();
     for (int step = 1; step < max_new_tokens; ++step) {
         if (stop_on_eos && next_tok == cfg_.eos_token_id) break;
+        if (pos_ >= opts_.max_seq_len) break;
         int64_t t_id = (int64_t)next_tok;
         next_tok = forward_tokens(&t_id, 1, true, -1, nullptr);
         generated.push_back((int64_t)next_tok);

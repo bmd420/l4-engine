@@ -224,3 +224,12 @@ Verified `CUDA0: NVIDIA L4 (22563 MiB, 22369 MiB free)` via `llama-server --list
 | **`l4-engine` DFlash2 (`A1`, Full 248K)** | **`20,340 / 2,223 MiB`** | **`136.91 tok/s` (`1.46×` MTP)** | **`110.21 tok/s` (`1.09×` MTP)** | **`199.21 tok/s` (`1.61×` DFlash)** | `79.99 tok/s` (`0.87×` MTP) | `1,100.70 tok/s` (`chunk=256`) |
 
 - **Note:** On the earlier `task-812` attempt, `llama-server` silently lacked `cu12` runtime libraries (`0 MiB` VRAM, ~9 tok/s CPU fallback); those numbers were discarded and never recorded. Only verified GPU runs (`task-832`) are logged above.
+
+### M2-F: Post-Review Hardening & Regression Verification (`2026-12-19`, Live Colab L4 `sm_89`)
+
+Applied all 4 code-review fixes (ping-pong event-synchronized `HostTableEngine` pinned buffers + `gather_embed_only` bounds checks; QSA `update_indexer_compressed_k_kernel` writing newly completed groups during `verify_readonly` for `pos >= 2048`; `dflash2_shortlist` default `false` + `--dflash2-shortlist` CLI flag; `max_prefill_chunk` clamping, duplicate mid-layer `copy_aux_hc_mean_kernel` removal, and `pos_ >= max_seq_len` loop guards) and upgraded `probes/colab_pack.py` to detached PID-1 execution with incremental base64 log polling.
+
+- **Build:** `nvcc 13.0.88` / `g++ 13.3.0`, `-arch=sm_89`, `0` warnings (`test_kernels` + `l4_qwen4_cli`).
+- **Parity Suite (`./build/test_kernels`):** **35/35 PASS** (all 33 M2 checks + 2 new regression tests):
+  - `qsa_verify_readonly (slot3>budget)`: `max_abs=3.0518e-05`, `cos=1.00000000`, bit-exact `idx_k_tail` invariance during verify + exact `commit(n=5)`.
+  - `host_tables_async_pingpong`: `async_6chunk_exact=1 (emb=1 ple=1 eo=1)` (6 back-to-back async `gather_and_upload` chunks + 4 `gather_embed_only` calls behind busy GPU delay kernels, zero inter-chunk host sync).

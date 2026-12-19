@@ -59,9 +59,13 @@ private:
     // Precomputed 256-entry LUT: F8_E4M3 byte -> BF16(fp8(b) * ngram_weight_scale)
     uint16_t fp8_to_bf16_lut_[256] = {};
 
-    // Pinned host staging buffers [max_batch, 2048] BF16 (only 2 MiB each at max_batch=512!)
-    uint16_t* h_embed_pinned_ = nullptr;
-    uint16_t* h_ple_pinned_ = nullptr;
+    // Double-buffered pinned host staging [2][max_batch, 2048] BF16 + HtoD completion events
+    // (prevents CPU overwrite of in-flight async DMA during multi-chunk prefill!)
+    uint16_t* h_embed_pinned_[2] = {nullptr, nullptr};
+    uint16_t* h_ple_pinned_[2] = {nullptr, nullptr};
+    cudaEvent_t htod_done_[2] = {nullptr, nullptr};
+    int ping_ = 0;
+    std::vector<int64_t> ngram_ids_buf_;
 };
 
 } // namespace l4
