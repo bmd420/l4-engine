@@ -208,7 +208,7 @@ All measurements on the **same Google Colab NVIDIA L4** (`22,563.12 MiB` `cuMemG
 
 - **Tap A/B Verdict:** `attn_in_next` (`[20,24,28,32,36]`) achieved **`avg AL = 5.231`** vs `2.793` for `hc_mean` (**`+87.3%` higher acceptance**).
 - **Shortlist A/B Verdict:** After the `22.2×` 2-stage `topk_logits` fix and `8.5×` FlashDecoding draft GQA fix, **Full 248K FP8 draft head (`4.58–5.53 ms`) beat naive `0..16383` Shortlist (`2.22–3.24 ms`) on every prompt** while freeing `32 MiB` VRAM. (`--dflash2-shortlist` remains optional for future frequency-ordered vocab tables.)
-- **Exact Greedy Equivalence:** `A1`, `A2`, and `A3` generated **100% bit-identical** outputs to each other across all 4 prompts (`paris`, `dijkstra`, `math`, `general`). vs `M=1` S2: `math 192/192`, `dijkstra 152/192`, `general 19/192`, `paris 5/64` (standard BF16 rounding variance between `M=8` and `M=1` matmuls).
+- **Cross-Variant Parity (`M=8` vs `M=1` Rounding Variance):** `A1`, `A2`, and `A3` generated **100% bit-identical** outputs to each other across all 4 prompts (`paris`, `dijkstra`, `math`, `general`). vs `M=1` S2: `math 192/192`, `dijkstra 152/192`, `general 19/192`, `paris 5/64` (BF16 rounding variance between `M=8` and `M=1` matmuls—not bit-exact `M=8` vs `M=1` equivalence).
 - **Prefill (`A1`, `max_chunk=256`):** `pp512 = 1,100.70 tok/s` (`465.16 ms`), `pp2048 = 1,100.35 tok/s` (`1,861.22 ms`).
 
 ### M2-E: Head-to-Head vs `llama-server` (`b13492`, `CUDA0: NVIDIA L4`, Same VM, `ctx=8192`)
@@ -343,3 +343,83 @@ Fixed `HostBuffer::alloc` → `resize` in `qwen4_runner.cu` and `test_kernels.cu
 | **Auto 2-Tier `1M` (`1,048,576` tok)** | **`hot=253,952 tok` + `5.62 GiB` Host** | **`21,996 / 567 MiB`** | `pp512`: **`1,477.70`** | **`213.72`** (`127 tok`, `8.000`) | `3.85 / 31.45 / 0.95` |
 
 - **Note:** `max_seq=1,048,576` auto-sized Tier-1 VRAM hot ring to `253,952` tokens (`63,488` groups) + `5.62 GiB` `MADV_HUGEPAGE` Host RAM + `330 MiB` FP8 indexer keys while leaving `567 MiB` VRAM headroom and preserving `97.7%–99.6%` of `8K` `pp512`/`tg128` speed!
+
+---
+
+## Milestone 3C: P0 Hardening, `T > 0` DFlash2 Rejection Sampling & `2.48×` FP8 Prefill (`2026-12-19`, Live Colab L4 `sm_89`)
+
+Base commit: `49d5d2f` (`nvcc 13.0.88` / `g++ 13.3.0`, `-arch=sm_89 -march=cascadelake`, **0 warnings**). Also fixed a live CDN tail-straggler stall observed in `task-1557` (seg `76/77` trickling at `~167 KiB/s` because `LOW_SPEED_LIMIT` was `1 KiB/s / 30s`) by adding adaptive low-speed tail retry (`1 MiB/s / 8s` attempts 1–2, `256 KiB/s / 15s` attempts 3–4, `1 KiB/s / 30s` attempts 5–6) with a fresh `curl_easy_init()` handle on retry.
+
+### M3C-A: Parity, Safety, Packaging & Hardened Server Checks
+
+- **Local Python P0 Suite (`python tests/test_python_p0.py`):** **7/7 PASS** in `2.234s` (O(n) sliding-window `StreamingDetokenizer` linear scaling + UTF-8/special exactness, `_RollingStopMatcher`, Bearer auth, body/token/sampling caps, queue bound `429`, exception isolation `500`, SSE happy path).
+- **Kernel Parity Suite (`./build/test_kernels`, `task-1557`):** **43/43 PASS** (added 3 M3C checks):
+  - `m3c_exception_safety`: `slab_throw=1 oob_throw=1 -> PASS`
+  - `m3c_dflash2_reject_sample`: `lowT_exact=1 q_norm=1 mc_tvd=0.00520 -> PASS` (40K-trial Monte Carlo exact Leviathan/Chen rejection sampling)
+  - `fp8_pq_splitk8 (M=128,256x8192)`: `max_abs=2.5918e-02 | cos=0.99968250 -> PASS`
+- **HTTP Range Streaming Parity (`./build/test_http_stream`, `task-1557` & `task-1586`):** **PASS** — added spoofed `Content-Range` rejection (`[test_http_stream] Spoofed Content-Range rejection PASS!`), plus all 5 `StreamTargetKind`s, gap skip, 302 auth strip, and TCP-drop resume bit-exact (fixed `test_http_stream.cpp` `GPU_FP8_PER_ROW` to multiply by `1.0f / sc` matching `http_stream_loader.cpp`).
+- **Wheel (`l4_engine-0.3.1-cp312-abi3-linux_x86_64.whl`, `task-1586`):** **`1.12 MiB`** (`1,171,645 B`), `requires-python = ">=3.12"` aligned with `cp312`, `-march=cascadelake` (optional `-DL4_PORTABLE_CPU=ON`), zero `torch`/`transformers`, `vram_free_mib = 22,369.125`.
+
+### M3C-B: Prefill Cold-L2 Profiler & Shootout (`task-1517`, `task-1539`)
+
+Baseline prefill breakdown (`probes/profile_pp512.cu`, before M3C Phase 3 edits):
+
+| Op (Cold L2) | `PP512` (`tasks=361`, `1.41×`) | `PP1024` (`tasks=622`, `2.43×`) |
+| :--- | ---: | ---: |
+| `moe_gate_up` (`×40`) | `68.88 ms` (`1.7220`) | `96.84 ms` (`2.4211`) |
+| `moe_down` (`×40`) | `36.61 ms` (`0.9153`) | `58.38 ms` (`1.4595`) |
+| `fp8 mhc256` (`×80`) | **`45.35 ms` (`0.5669`)** | `47.14 ms` (`0.5893`) |
+| `gdn_recur` (`×30`) | `24.45 ms` (`0.8149`) | `52.98 ms` (`1.7661`) |
+| `fp8 8kx2k` (`×40`) | `23.95 ms` (`0.5988`) | `43.76 ms` (`1.0940`) |
+| `fp8 2kx4k` (`×40`) | `13.38 ms` (`0.3345`) | `25.68 ms` (`0.6420`) |
+| `gdn_conv1d` (`×30`) | `8.16 ms` (`0.2719`) | `17.73 ms` (`0.5910`) |
+| `moe_reduce` / `build_tasks` / `moe_act` (`×40`) | `2.99 / 1.43 / 1.39 ms` | `5.78 / 2.26 / 2.61 ms` |
+| **Accounted Total** | **`226.59 ms` (`2,259.6 tok/s` ceiling)** | **`353.18 ms` (`2,899.4 tok/s` ceiling)** |
+
+Standalone cold-L2 shootout (`task-1539`, pre-quantized double-buffered `uint4` `pq64` + deterministic `SPLIT_K=8`, `MT=32` MoE prefill):
+
+| Kernel / Shape | Baseline (`ms`) | Candidates (`ms`) | Selected (`ms`, Speedup) |
+| :--- | ---: | :--- | ---: |
+| `qkv/q [8192×2048]` `M=512` (`×40`) | `0.5929` (`23.72`) | `pq64x128=0.3366`, `pq128x64=0.3229` | **`pq64=0.3299` (`1.80×`)** |
+| `z [4096×2048]` `M=512` (`×30`) | `0.3371` (`10.11`) | `pq64x128=0.1831`, `pq128x64=0.1840` | **`pq64=0.1787` (`1.89×`)** |
+| `out/o [2048×4096]` `M=512` (`×40`) | `0.3325` (`13.30`) | `pq64x128=0.2096`, `pq128x64=0.2191` | **`pq64=0.2048` (`1.62×`)** |
+| `mhc_d [256×8192]` `M=512` (`×80`) | `0.5610` (`44.88`) | `pq64=0.1418`, `pq64x128=0.1613`, `pq128x64=0.1749` | **`sk8=0.0964` (`5.82×`, `-37.17 ms`)** |
+| `mhc_u [8192×256]` `M=512` (`×80`) | `0.1034` (`8.27`) | `pq64x128=0.0867`, `pq128x64=0.0894` | **`pq64=0.0804` (`1.29×`)** |
+| `sh_gu [512×2048]` `M=512` (`×80`) | `0.1473` (`11.78`) | `pq64x128=0.0490`, `pq128x64=0.0515`, `sk=0.0536` | **`pq64=0.0444` (`3.32×`)** |
+| `sh_dn [2048×512]` `M=512` (`×40`) | `0.0551` (`2.21`) | `pq64x128=0.0437`, `pq128x64=0.0454` | **`pq64=0.0406` (`1.36×`)** |
+| **Total Dense FP8 `M=512`** | **`114.27 ms`** | `pq64x128` / `pq128x64` rejected (dynamic SMEM, mostly slower) | **`46.06 ms` (`2.48×`, `-68.21 ms`)** |
+| MoE Prefill `M=512` (`×40`) | `cap16 (361)`: `105.87` | `gu=1.7239 dn=0.9228` vs `cap32: gu=1.7224 dn=0.9283` | `cap32 (256)`: `106.02 ms` (`~1.00×`) |
+| **MoE Prefill `M=1024` (`×40`)** | `cap16 (622)`: `173.82` | `cap16: gu=2.7913 dn=1.5543` vs `cap32: gu=2.2260 dn=1.2349` | **`cap32 (366)`: `138.44 ms` (`1.26×`, `-35.38 ms`)** |
+
+### M3C-C: End-to-End Zero-Disk Benchmarks (`probes/bench_qwen4.py`, `task-1557`)
+
+Zero-disk HTTP loads during `task-1557` ran at `435–452 MB/s` (`90.50–93.87s` Qwen4 + `7.04–7.41s` DFlash2, `0 B` disk; CDN ingress slower than `task-1349`'s `1,377 MB/s`).
+
+| Config (`max_seq=8192`, `nvfp4-kv`, `df2=FP8`) | Slab / VRAM (`Used / Free`) | Prompt | `pp` (`ms` / `tok/s`) | `tg` (`tok` / `tok/s`, `AL`) | Step (`d / v / c ms`) |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| `chunk=512` (`bench_qwen4.py`) | `20,080` / `20,306 / 2,257` | `paris` (`5`) | `25.51 ms` (`196.02`) | `63` / `69.34` (`2.615`) | `4.31 / 29.75 / 0.76` |
+| `chunk=512` (`bench_qwen4.py`) | `20,080` / `20,306 / 2,257` | `dijkstra` (`26`) | `70.87 ms` (`366.88`) | `191` / **`149.26`** (`5.306`) | `4.38 / 30.26 / 0.80` |
+| `chunk=512` (`bench_qwen4.py`) | `20,080` / `20,306 / 2,257` | `math` (`45`) | `81.49 ms` (`552.19`) | `191` / `115.54` (`4.152`) | `4.39 / 30.65 / 0.79` |
+| `chunk=512` (`bench_qwen4.py`) | `20,080` / `20,306 / 2,257` | `general` (`35`) | `77.19 ms` (`453.42`) | `191` / `57.16` (`2.054`) | `4.41 / 30.64 / 0.76` |
+| `chunk=512` (`bench_qwen4.py`) | `20,080` / `20,306 / 2,257` | `pp512_tg128` | `276.51 ms` (**`1,851.66`**, `+22.4%` vs M3B) | `127` / **`216.02`** (`8.000`) | `4.60 / 31.20 / 0.84` |
+| `chunk=512` (`bench_qwen4.py`) | `20,080` / `20,306 / 2,257` | `pp2048_tg64` | `1,151.42 ms` (**`1,778.67`**, `+22.5%` vs M3B) | `63` / `177.44` (`7.444`) | `5.21 / 33.30 / 0.84` |
+| `chunk=512` flat (spill parity ref) | `20,080` / `20,306 / 2,257` | `pp2560_tg64` | `1,486.52 ms` (`1,722.14`) | `63` / `164.81` (`6.889`) | `5.23 / 34.19 / 0.84` |
+| `chunk=512` 2-tier (`hot=2048`) | `20,056` / `20,270 / 2,293` | `pp2560_tg64` | `1,582.30 ms` (`1,617.90`) | `63` / `155.21` (`6.400`) | `4.50 / 34.42 / 0.91` |
+| **`chunk=1024`** (`scratch=222.38`) | `20,182` / `20,408 / 2,155` | `pp512_tg64` | `264.82 ms` (**`1,933.38`**) | `63` / `209.61` (`8.000`) | `4.58 / 32.02 / 0.85` |
+| **`chunk=1024`** (`scratch=222.38`) | `20,182` / `20,408 / 2,155` | `pp1024_tg64` | `524.81 ms` (**`1,951.19`**) | `63` / `207.82` (`8.000`) | `4.84 / 32.09 / 0.85` |
+| **`chunk=1024`** (`scratch=222.38`) | `20,182` / `20,408 / 2,155` | `pp2048_tg64` | `1,098.17 ms` (**`1,864.91`**, `+28.5%` vs M3B) | `63` / `176.54` (`7.444`) | `5.22 / 33.48 / 0.84` |
+
+- **Spill Parity (`bench_qwen4.py`):** `[SPILL PARITY] flat vs 2tier(hot=2048) pp2560 exact=64/64`.
+
+### M3C-D: Live Python `0.3.1` Wheel — `T > 0` DFlash2 Rejection Sampling & Hardened SSE (`task-1586`)
+
+Zero-disk load: `91.50s (447 MB/s)` Qwen4 + `8.53s` DFlash2 (`0 B` disk); VRAM `20,306 / 2,257 MiB` free.
+
+| Check / Endpoint | Config | Result / Throughput | Avg Accept Len | Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| Overlong prompt (`8193 > 8192`) | `Qwen4Engine.generate_ids` | Raised `ValueError` | — | Process survives cleanly (no `std::exit(1)`) |
+| `Qwen4Engine.chat` (`dijkstra`, 192 tok) | DFlash2, `T=0.7, K=20, P=0.95, seed=42` | **`119.84 tok/s`** (`1.90×` vs `M=1` `63.16`) | `4.432` | `pp=532.0 tok/s`, valid typed Python |
+| `Qwen4Engine.chat` (`math`, 128 tok) | DFlash2, `T=0.7, K=20, P=0.95, seed=7` | **`157.09 tok/s`** (`2.49×` vs `M=1` `63.16`) | `5.955` | `pp=577.3 tok/s`, valid derivation |
+| `GET /v1/models` (no auth) | `api_key` configured | **`401 Unauthorized`** | — | Bearer `hmac.compare_digest` enforced |
+| `POST /v1/chat/completions` (`temp=-1.0`) | `api_key` configured | **`400 Bad Request`** | — | Strict sampling parameter validation |
+| `POST /v1/chat/completions` (`stream=true`) | Auth + `T=0.7`, Fibonacci | **`229.79 tok/s`** (`200 OK`) | `8.000` | `prefill_ms=72.46`, `decode_ms=139.25`, exact output |

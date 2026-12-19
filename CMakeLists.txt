@@ -14,12 +14,19 @@ option(L4_BUILD_PROBES "Build Phase 0 standalone CUDA probes" ON)
 option(L4_BUILD_TESTS  "Build C++/CUDA parity and streaming tests" ON)
 option(L4_BUILD_CLI    "Build standalone C++ CLI binary" ON)
 option(L4_BUILD_PYTHON "Build zero-PyTorch nanobind Python extension" OFF)
+option(L4_PORTABLE_CPU "Use x86-64-v3 instead of Cascade Lake AVX-512" OFF)
 
 find_package(CUDAToolkit REQUIRED)
 
+if(L4_PORTABLE_CPU)
+    set(L4_CPU_ARCH_FLAG "-march=x86-64-v3")
+else()
+    set(L4_CPU_ARCH_FLAG "-march=cascadelake")
+endif()
+
 add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CXX>:-march=native>
+    $<$<COMPILE_LANGUAGE:CXX>:${L4_CPU_ARCH_FLAG}>
     $<$<COMPILE_LANGUAGE:CXX>:-Wall>
     $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3>

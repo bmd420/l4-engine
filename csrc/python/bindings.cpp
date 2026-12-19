@@ -16,7 +16,7 @@ namespace {
 
 nb::dict get_build_info() {
     nb::dict d;
-    d["version"] = "0.3.0";
+    d["version"] = "0.3.1";
     d["cuda_arch"] = "sm_89";
     int rt_ver = 0;
     if (cudaRuntimeGetVersion(&rt_ver) == cudaSuccess) {

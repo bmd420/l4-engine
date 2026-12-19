@@ -35,15 +35,15 @@ void HostTableEngine::init(const HostLookupTables* tables, const Qwen4Config& cf
 void HostTableEngine::release() {
     for (int s = 0; s < 2; ++s) {
         if (htod_done_[s]) {
-            CHECK_CUDA(cudaEventDestroy(htod_done_[s]));
+            CHECK_CUDA_WARN(cudaEventDestroy(htod_done_[s]));
             htod_done_[s] = nullptr;
         }
         if (h_embed_pinned_[s]) {
-            CHECK_CUDA(cudaFreeHost(h_embed_pinned_[s]));
+            CHECK_CUDA_WARN(cudaFreeHost(h_embed_pinned_[s]));
             h_embed_pinned_[s] = nullptr;
         }
         if (h_ple_pinned_[s]) {
-            CHECK_CUDA(cudaFreeHost(h_ple_pinned_[s]));
+            CHECK_CUDA_WARN(cudaFreeHost(h_ple_pinned_[s]));
             h_ple_pinned_[s] = nullptr;
         }
     }
@@ -94,9 +94,9 @@ void HostTableEngine::gather_and_upload(
     bool advance_state)
 {
     if (num_tokens <= 0 || num_tokens > max_batch_) {
-        std::fprintf(stderr, "[l4-engine] HostTableEngine num_tokens=%d out of range [1, %d]\n",
-                     num_tokens, max_batch_);
-        std::exit(1);
+        throw std::invalid_argument(
+            "[l4-engine] HostTableEngine num_tokens=" + std::to_string(num_tokens) +
+            " out of range [1, " + std::to_string(max_batch_) + "]");
     }
 
     const int slot = ping_;
@@ -109,9 +109,9 @@ void HostTableEngine::gather_and_upload(
     for (int t = 0; t < num_tokens; ++t) {
         int64_t tid = token_ids[t];
         if (tid < 0 || tid >= cfg_.vocab_size) {
-            std::fprintf(stderr, "[l4-engine] Token ID %lld out of vocab [0, %d)\n",
-                         (long long)tid, cfg_.vocab_size);
-            std::exit(1);
+            throw std::invalid_argument(
+                "[l4-engine] Token ID " + std::to_string(tid) +
+                " out of vocab [0, " + std::to_string(cfg_.vocab_size) + ")");
         }
         std::memcpy(h_embed_pinned_[slot] + (size_t)t * H,
                     tables_->embed_tokens.data() + (size_t)tid * H,
@@ -152,9 +152,9 @@ void HostTableEngine::gather_and_upload(
 
 void HostTableEngine::gather_embed_only(const int64_t* token_ids, int num_tokens, __nv_bfloat16* d_embed_out, cudaStream_t stream) {
     if (num_tokens <= 0 || num_tokens > max_batch_) {
-        std::fprintf(stderr, "[l4-engine] HostTableEngine::gather_embed_only num_tokens=%d out of range [1, %d]\n",
-                     num_tokens, max_batch_);
-        std::exit(1);
+        throw std::invalid_argument(
+            "[l4-engine] HostTableEngine::gather_embed_only num_tokens=" + std::to_string(num_tokens) +
+            " out of range [1, " + std::to_string(max_batch_) + "]");
     }
     const int slot = ping_;
     ping_ ^= 1;
@@ -164,9 +164,9 @@ void HostTableEngine::gather_embed_only(const int64_t* token_ids, int num_tokens
     for (int t = 0; t < num_tokens; ++t) {
         int64_t tid = token_ids[t];
         if (tid < 0 || tid >= cfg_.vocab_size) {
-            std::fprintf(stderr, "[l4-engine] Token ID %lld out of vocab [0, %d)\n",
-                         (long long)tid, cfg_.vocab_size);
-            std::exit(1);
+            throw std::invalid_argument(
+                "[l4-engine] Token ID " + std::to_string(tid) +
+                " out of vocab [0, " + std::to_string(cfg_.vocab_size) + ")");
         }
         std::memcpy(h_embed_pinned_[slot] + (size_t)t * H,
                     tables_->embed_tokens.data() + (size_t)tid * H,

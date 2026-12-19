@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <numeric>
 #include <sstream>
@@ -87,7 +88,8 @@ int main(int argc, char** argv) {
     std::printf("\n");
 
     l4::Qwen4Runner runner;
-    runner.load(model_dir, opts);
+    try {
+        runner.load(model_dir, opts);
 
     if (!suite_file.empty()) {
         // Format per line: <label>|<max_new>|<comma_token_ids>
@@ -191,4 +193,8 @@ int main(int argc, char** argv) {
                     timing.spec_commit_ms / timing.spec_steps);
     }
     return 0;
+    } catch (const std::exception& exc) {
+        std::fprintf(stderr, "[cli] ERROR: %s\n", exc.what());
+        return 1;
+    }
 }

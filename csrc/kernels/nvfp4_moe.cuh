@@ -19,7 +19,7 @@ namespace l4 {
 struct MoEExpertTask {
     int expert_id;
     int pair_offset;
-    int num_tokens; // 1..16
+    int num_tokens; // 1..32 (1..8 verify, 1..32 prefill)
 };
 
 namespace detail {
@@ -282,7 +282,7 @@ __global__ void build_moe_tasks_kernel(
     int32_t* __restrict__ sorted_pair_ids,
     float* __restrict__ sorted_weights,
     int32_t* __restrict__ num_tasks_out,
-    int M)
+    int M, int task_cap = 32)
 {
     __shared__ int counts[256];
     __shared__ int cursors[256];
@@ -301,7 +301,7 @@ __global__ void build_moe_tasks_kernel(
             cursors[e] = off;
             int c = counts[e], rem = c, cur = off;
             while (rem > 0) {
-                int chunk = (rem > 16) ? 16 : rem;
+                int chunk = (rem > task_cap) ? task_cap : rem;
                 tasks[nt++] = {e, cur, chunk};
                 cur += chunk;
                 rem -= chunk;
@@ -602,8 +602,8 @@ __global__ void nvfp4_moe_down_coal_kernel(
     }
 }
 
-// Upgraded K_TILE=128 double-buffered SMEM (8 KiB total -> high SM occupancy!) + uint4 vectorized
-// weight prefetch Tensor Core mma.sync.m16n8k16 NVFP4 MoE Prefill kernel (M > 8)!
+// Upgraded MT=32 double-buffered K_TILE=128 SMEM (17 KiB total -> high SM occupancy!) + uint4 vectorized
+// weight prefetch Tensor Core mma.sync.m16n8k16 NVFP4 MoE Prefill kernel (1.00x reads @ M=512, -35.4 ms @ M=1024!).
 template <bool DUAL_SCALE2, bool APPLY_ROUTING_WEIGHT>
 __global__ void nvfp4_mma_moe_prefill_kernel(
     const __nv_bfloat16* __restrict__ X,
@@ -618,11 +618,13 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
     __nv_bfloat16* __restrict__ Y_out,
     int N, int K)
 {
-    constexpr int K_TILE = 128; // 16 tokens x 128 BF16 = 4 KiB per buf (8 KiB double-buffered!)
+    constexpr int MT = 32;      // 2 x m16 tiles share ONE W load & unpack in registers!
+    constexpr int MS = MT / 16; // 2
+    constexpr int K_TILE = 128;
     constexpr int K_STRIDE = K_TILE + 8;
     constexpr int N_SUB = 2;    // 16 rows/warp -> 64 rows/CTA (4 warps)
 
-    __shared__ alignas(16) __nv_bfloat16 smem_x[2][16 * K_STRIDE];
+    __shared__ alignas(16) __nv_bfloat16 smem_x[2][MT * K_STRIDE];
 
     const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
@@ -658,7 +660,12 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
         const size_t exp_s = (size_t)task.expert_id * N * (K >> 4);
         const int half_n = N >> 1;
 
-        float d0[N_SUB] = {}, d1[N_SUB] = {}, d2[N_SUB] = {}, d3[N_SUB] = {};
+        float d[MS][N_SUB][4];
+        #pragma unroll
+        for (int ms = 0; ms < MS; ++ms)
+            #pragma unroll
+            for (int st = 0; st < N_SUB; ++st)
+                d[ms][st][0] = d[ms][st][1] = d[ms][st][2] = d[ms][st][3] = 0.0f;
 
         const int row0 = warp_n + group_id;
         const int row1 = warp_n + 8 + group_id;
@@ -667,10 +674,6 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
         const uint8_t* sp0 = W_scale  + exp_s + (size_t)row0 * (K >> 4);
         const uint8_t* sp1 = W_scale  + exp_s + (size_t)row1 * (K >> 4);
 
-        const bool m_lo = (group_id < M_e);
-        const bool m_hi = (group_id + 8 < M_e);
-
-        // Preload tile 0
         load_x_tile(0, task, 0);
         __syncthreads();
 
@@ -678,12 +681,8 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
             const int cur = kt & 1;
             const int nxt = cur ^ 1;
             const int k0 = kt * K_TILE;
-            if (kt + 1 < k_tiles) {
-                load_x_tile(nxt, task, (kt + 1) * K_TILE);
-            }
+            if (kt + 1 < k_tiles) load_x_tile(nxt, task, (kt + 1) * K_TILE);
 
-            // ONE 16-byte coalesced uint4 load per row across tid=0..3 (= 64B = 8 K=16 sub-steps!)
-            // tid=0 holds kk=0,1; tid=1 holds kk=2,3; tid=2 holds kk=4,5; tid=3 holds kk=6,7!
             uint4 w_vec[N_SUB];
             uint32_t s_lo[N_SUB], s_hi[N_SUB];
             const int w_off = (k0 >> 1);
@@ -702,14 +701,19 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
                 const int k_smem = kk << 4;
                 const int src_lane = (group_id << 2) | (kk >> 1);
                 const bool hi_half = (kk & 1) != 0;
-                uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-                if (m_lo) {
-                    const uint32_t* xm0 = reinterpret_cast<const uint32_t*>(smem_x[cur] + group_id * K_STRIDE + k_smem);
-                    a0 = xm0[tid]; a2 = xm0[tid + 4];
-                }
-                if (m_hi) {
-                    const uint32_t* xm1 = reinterpret_cast<const uint32_t*>(smem_x[cur] + (group_id + 8) * K_STRIDE + k_smem);
-                    a1 = xm1[tid]; a3 = xm1[tid + 4];
+                uint32_t a[MS][4];
+                #pragma unroll
+                for (int ms = 0; ms < MS; ++ms) {
+                    const int ml = ms * 16 + group_id;
+                    const int mh = ml + 8;
+                    if (ml < M_e) {
+                        const uint32_t* xm0 = reinterpret_cast<const uint32_t*>(smem_x[cur] + ml * K_STRIDE + k_smem);
+                        a[ms][0] = xm0[tid]; a[ms][2] = xm0[tid + 4];
+                    } else { a[ms][0] = a[ms][2] = 0; }
+                    if (mh < M_e) {
+                        const uint32_t* xm1 = reinterpret_cast<const uint32_t*>(smem_x[cur] + mh * K_STRIDE + k_smem);
+                        a[ms][1] = xm1[tid]; a[ms][3] = xm1[tid + 4];
+                    } else { a[ms][1] = a[ms][3] = 0; }
                 }
                 #pragma unroll
                 for (int st = 0; st < N_SUB; ++st) {
@@ -726,11 +730,14 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
                     b1_bf = __hmul2(b1_bf, sh2);
                     uint32_t b0 = *reinterpret_cast<uint32_t*>(&b0_bf);
                     uint32_t b1 = *reinterpret_cast<uint32_t*>(&b1_bf);
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+f"(d0[st]), "+f"(d1[st]), "+f"(d2[st]), "+f"(d3[st])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    #pragma unroll
+                    for (int ms = 0; ms < MS; ++ms) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(d[ms][st][0]), "+f"(d[ms][st][1]), "+f"(d[ms][st][2]), "+f"(d[ms][st][3])
+                            : "r"(a[ms][0]), "r"(a[ms][1]), "r"(a[ms][2]), "r"(a[ms][3]), "r"(b0), "r"(b1));
+                    }
                 }
             }
             __syncthreads();
@@ -747,19 +754,24 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
             } else {
                 s2_0 = s2_1 = W_scale2[task.expert_id];
             }
-            if (m_lo) {
-                int p_sorted = task.pair_offset + group_id;
-                float rw = APPLY_ROUTING_WEIGHT ? sorted_weights[p_sorted] : 1.0f;
-                int dst_row = APPLY_ROUTING_WEIGHT ? sorted_pair_ids[p_sorted] : p_sorted;
-                Y_out[(size_t)dst_row * N + col0] = __float2bfloat16(d0[st] * s2_0 * rw);
-                Y_out[(size_t)dst_row * N + col1] = __float2bfloat16(d1[st] * s2_1 * rw);
-            }
-            if (m_hi) {
-                int p_sorted = task.pair_offset + group_id + 8;
-                float rw = APPLY_ROUTING_WEIGHT ? sorted_weights[p_sorted] : 1.0f;
-                int dst_row = APPLY_ROUTING_WEIGHT ? sorted_pair_ids[p_sorted] : p_sorted;
-                Y_out[(size_t)dst_row * N + col0] = __float2bfloat16(d2[st] * s2_0 * rw);
-                Y_out[(size_t)dst_row * N + col1] = __float2bfloat16(d3[st] * s2_1 * rw);
+            #pragma unroll
+            for (int ms = 0; ms < MS; ++ms) {
+                const int ml = ms * 16 + group_id;
+                const int mh = ml + 8;
+                if (ml < M_e) {
+                    int p_sorted = task.pair_offset + ml;
+                    float rw = APPLY_ROUTING_WEIGHT ? sorted_weights[p_sorted] : 1.0f;
+                    int dst_row = APPLY_ROUTING_WEIGHT ? sorted_pair_ids[p_sorted] : p_sorted;
+                    Y_out[(size_t)dst_row * N + col0] = __float2bfloat16(d[ms][st][0] * s2_0 * rw);
+                    Y_out[(size_t)dst_row * N + col1] = __float2bfloat16(d[ms][st][1] * s2_1 * rw);
+                }
+                if (mh < M_e) {
+                    int p_sorted = task.pair_offset + mh;
+                    float rw = APPLY_ROUTING_WEIGHT ? sorted_weights[p_sorted] : 1.0f;
+                    int dst_row = APPLY_ROUTING_WEIGHT ? sorted_pair_ids[p_sorted] : p_sorted;
+                    Y_out[(size_t)dst_row * N + col0] = __float2bfloat16(d[ms][st][2] * s2_0 * rw);
+                    Y_out[(size_t)dst_row * N + col1] = __float2bfloat16(d[ms][st][3] * s2_1 * rw);
+                }
             }
         }
     }
@@ -858,7 +870,7 @@ inline void launch_moe_layer(
         detail::build_moe_tasks_kernel<<<1, 256, 0, stream>>>(
             scratch_topk_ids, scratch_topk_weights,
             scratch_tasks, scratch_sorted_toks, scratch_sorted_pairs, scratch_sorted_weights,
-            scratch_num_tasks, M);
+            scratch_num_tasks, M, 8);
         CHECK_CUDA(cudaGetLastError());
 
         detail::nvfp4_moe_gate_up_silu_coal_kernel<<<L4_SM_COUNT * 2, 256, 0, stream>>>(
@@ -878,11 +890,11 @@ inline void launch_moe_layer(
             scratch_pair_down, scratch_shared_out, scratch_shared_gate_logit, out, M, 2048);
         CHECK_CUDA(cudaGetLastError());
     } else {
-        // Prefill: double-buffered K_TILE=128 SMEM (8.5 KiB!) Tensor Core mma.sync.m16n8k16!
+        // Prefill: double-buffered MT=32 K_TILE=128 SMEM (17 KiB!) Tensor Core mma.sync.m16n8k16!
         detail::build_moe_tasks_kernel<<<1, 256, 0, stream>>>(
             scratch_topk_ids, scratch_topk_weights,
             scratch_tasks, scratch_sorted_toks, scratch_sorted_pairs, scratch_sorted_weights,
-            scratch_num_tasks, M);
+            scratch_num_tasks, M, 32);
         CHECK_CUDA(cudaGetLastError());
 
         detail::nvfp4_mma_moe_prefill_kernel<true, false><<<L4_SM_COUNT * 2, 128, 0, stream>>>(

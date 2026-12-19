@@ -97,6 +97,37 @@ def _build_sampling_params(
     return sp
 
 
+class _RollingStopMatcher:
+    """O(len(delta) * num_stops) rolling-suffix stop-string detector."""
+
+    def __init__(self, stops: Sequence[str]) -> None:
+        self._stops = [s for s in stops if s]
+        self._max_len = max((len(s) for s in self._stops), default=0)
+        self._tail = ""
+
+    def __bool__(self) -> bool:
+        return bool(self._stops)
+
+    def feed(self, delta: str) -> int | None:
+        """Returns cut offset inside `delta` (<= 0 if match started in prior tail), or None."""
+        if not self._stops or not delta:
+            return None
+        prev_len = len(self._tail)
+        combined = self._tail + delta
+        cut_pos: int | None = None
+        for s in self._stops:
+            idx = combined.find(s)
+            if idx >= 0 and (cut_pos is None or idx < cut_pos):
+                cut_pos = idx
+        if cut_pos is not None:
+            return cut_pos - prev_len
+        if self._max_len > 1:
+            self._tail = combined[-(self._max_len - 1) :]
+        else:
+            self._tail = ""
+        return None
+
+
 class Qwen4Engine:
     """Zero-PyTorch bare-metal Qwen4-35B-A3B engine for Google Colab L4."""
 
@@ -135,6 +166,8 @@ class Qwen4Engine:
         info["dflash2"] = self.runner.has_dflash2()
         info["max_seq_len"] = self.config.max_seq_len
         info["nvfp4_kv"] = self.config.nvfp4_kv
+        info["is_paged_kv"] = self.runner.is_paged_kv()
+        info["paged_hot_tokens"] = self.runner.paged_hot_tokens()
         return info
 
     def _finish_reason(
@@ -272,17 +305,16 @@ class Qwen4Engine:
 
         hit_stop_str = False
         detok = self.tokenizer.new_stream_detokenizer(skip_special_tokens=True) if stops_str else None
-        acc_text = ""
+        matcher = _RollingStopMatcher(stops_str)
 
         def _on_tok(tid: int) -> bool:
-            nonlocal hit_stop_str, acc_text
+            nonlocal hit_stop_str
             if detok is None or int(tid) in stop_set:
                 return True
-            acc_text += detok.push(int(tid))
-            for s in stops_str:
-                if s and s in acc_text:
-                    hit_stop_str = True
-                    return False
+            delta = detok.push(int(tid))
+            if delta and matcher.feed(delta) is not None:
+                hit_stop_str = True
+                return False
             return True
 
         with self._lock:
@@ -367,9 +399,9 @@ class Qwen4Engine:
         th.start()
 
         detok = self.tokenizer.new_stream_detokenizer(skip_special_tokens=True)
+        matcher = _RollingStopMatcher(stops_str)
         in_think = parse_thinking and started_in_thinking
         think_buf = ""
-        full_text = ""
         hit_stop_str = False
 
         try:
@@ -384,20 +416,13 @@ class Qwen4Engine:
                     delta = detok.push(tid)
                     if not delta:
                         continue
-                    prev_len = len(full_text)
-                    full_text += delta
-                    if stops_str:
-                        cut_pos = None
-                        for s in stops_str:
-                            if s:
-                                idx = full_text.find(s)
-                                if idx >= 0 and (cut_pos is None or idx < cut_pos):
-                                    cut_pos = idx
-                        if cut_pos is not None:
+                    if matcher:
+                        cut = matcher.feed(delta)
+                        if cut is not None:
                             hit_stop_str = True
                             cancel.set()
-                            if cut_pos > prev_len:
-                                delta = delta[: cut_pos - prev_len]
+                            if cut > 0:
+                                delta = delta[:cut]
                             else:
                                 continue
                     if parse_thinking and in_think:

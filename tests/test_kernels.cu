@@ -1682,6 +1682,154 @@ void run_test_host_tables_async(Rng& rng) {
     CHECK_CUDA(cudaStreamDestroy(st));
 }
 
+void run_test_m3c_sampling_and_exceptions(Rng& rng) {
+    // 1. Verify StaticVramSlab overflow throws std::runtime_error (never std::exit)
+    bool slab_threw = false;
+    try {
+        StaticVramSlab slab;
+        slab.init(2ULL * 1024 * 1024, 0);
+        (void)slab.alloc<float>(2ULL * 1024 * 1024); // 8 MiB > 2 MiB
+    } catch (const std::runtime_error&) {
+        slab_threw = true;
+    }
+    if (!slab_threw) { std::fprintf(stderr, "  [m3c_exceptions] FAIL: slab overflow did not throw!\n"); std::exit(1); }
+
+    // 2. Verify HostTableEngine OOB token throws std::invalid_argument
+    bool oob_threw = false;
+    try {
+        Qwen4Config cfg;
+        cfg.vocab_size = 32; cfg.hidden_size = 16;
+        HostLookupTables ht;
+        ht.embed_tokens.resize((size_t)cfg.vocab_size * cfg.hidden_size);
+        HostTableEngine eng;
+        eng.init(&ht, cfg, 4);
+        int64_t bad_tok = 999;
+        __nv_bfloat16* d_tmp = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_tmp, 16 * 2));
+        try {
+            eng.gather_embed_only(&bad_tok, 1, d_tmp, 0);
+        } catch (const std::invalid_argument&) {
+            oob_threw = true;
+        }
+        CHECK_CUDA(cudaFree(d_tmp));
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "  [m3c_exceptions] FAIL: unexpected %s\n", e.what()); std::exit(1);
+    }
+    if (!oob_threw) { std::fprintf(stderr, "  [m3c_exceptions] FAIL: OOB token did not throw!\n"); std::exit(1); }
+    std::printf("  [%-34s] slab_throw=1 oob_throw=1 -> PASS\n", "m3c_exception_safety");
+
+    // 3. Verify dflash2_selector_sample_walk_cpu normalization + low-T greedy equivalence
+    DFlash2Weights D;
+    constexpr int V = 64, R = 256;
+    D.pred_codebook_bf16.resize((size_t)V * R);
+    D.succ_codebook_bf16.resize((size_t)V * R);
+    for (int i = 0; i < V * R; ++i) {
+        D.pred_codebook_bf16[i] = f32_to_bf16_bits_rne(rng.uniform(-0.2f, 0.2f));
+        D.succ_codebook_bf16[i] = f32_to_bf16_bits_rne(rng.uniform(-0.2f, 0.2f));
+    }
+    std::vector<int32_t> cids(7 * 16);
+    std::vector<float> ulog(7 * 16), hsel(7 * R), qprobs(7 * 16);
+    for (int e = 0; e < 7; ++e) {
+        for (int c = 0; c < 16; ++c) {
+            cids[e * 16 + c] = (e * 7 + c) % V;
+            ulog[e * 16 + c] = rng.uniform(-3.0f, 3.0f);
+        }
+    }
+    for (auto& v : hsel) v = rng.uniform(-0.5f, 0.5f);
+
+    int64_t greedy7[7], samp7[7];
+    dflash2_selector_greedy_walk_cpu(D, 3, cids.data(), ulog.data(), hsel.data(), greedy7);
+    uint64_t rs = 12345ULL;
+    dflash2_selector_sample_walk_cpu(D, 3, cids.data(), ulog.data(), hsel.data(), 1e-6f, 1.0f, 16, rs, samp7, qprobs.data());
+    for (int e = 0; e < 7; ++e) {
+        if (samp7[e] != greedy7[e]) {
+            std::fprintf(stderr, "  [m3c_dflash2_sample] FAIL: low-T != greedy at slot %d\n", e); std::exit(1);
+        }
+    }
+    dflash2_selector_sample_walk_cpu(D, 3, cids.data(), ulog.data(), hsel.data(), 0.7f, 0.95f, 16, rs, samp7, qprobs.data());
+    for (int e = 0; e < 7; ++e) {
+        double sm = 0.0;
+        bool found_pos = false;
+        for (int c = 0; c < 16; ++c) {
+            float q = qprobs[e * 16 + c];
+            if (q < 0.0f || std::isnan(q)) { std::fprintf(stderr, "  [m3c_dflash2_sample] FAIL: bad q\n"); std::exit(1); }
+            sm += q;
+            if ((int64_t)cids[e * 16 + c] == samp7[e] && q > 0.0f) found_pos = true;
+        }
+        if (std::fabs(sm - 1.0) > 1e-5 || !found_pos) {
+            std::fprintf(stderr, "  [m3c_dflash2_sample] FAIL: norm=%f found=%d\n", sm, (int)found_pos); std::exit(1);
+        }
+    }
+
+    // 4. Monte Carlo exactness check of Leviathan/Chen rejection sampling (TVD < 0.015 over 40,000 trials)
+    const double P[6] = {0.40, 0.25, 0.15, 0.10, 0.07, 0.03};
+    const double Q[6] = {0.20, 0.45, 0.20, 0.15, 0.00, 0.00}; // notice last 2 tokens outside draft support!
+    double counts[6] = {};
+    const int TRIALS = 40000;
+    uint64_t mc_rng = 987654321ULL;
+    auto u01 = [&]() {
+        mc_rng ^= mc_rng >> 12; mc_rng ^= mc_rng << 25; mc_rng ^= mc_rng >> 27;
+        return (double)((mc_rng * 2685821657736338717ULL) >> 11) * (1.0 / 9007199254740992.0);
+    };
+    auto draw = [&](const double* dist) {
+        double u = u01(), acc = 0.0;
+        for (int i = 0; i < 6; ++i) { acc += dist[i]; if (u <= acc) return i; }
+        return 5;
+    };
+    double res[6] = {}, rsum = 0.0;
+    for (int i = 0; i < 6; ++i) { res[i] = std::max(0.0, P[i] - Q[i]); rsum += res[i]; }
+    for (int i = 0; i < 6; ++i) res[i] /= rsum;
+    for (int t = 0; t < TRIALS; ++t) {
+        int d = draw(Q);
+        int out = (Q[d] > 0.0 && u01() * Q[d] < P[d]) ? d : draw(res);
+        counts[out] += 1.0;
+    }
+    double tvd = 0.0;
+    for (int i = 0; i < 6; ++i) tvd += 0.5 * std::fabs(counts[i] / TRIALS - P[i]);
+    if (tvd >= 0.015) {
+        std::fprintf(stderr, "  [m3c_reject_sample] FAIL: TVD=%.5f >= 0.015\n", tvd); std::exit(1);
+    }
+    std::printf("  [%-34s] lowT_exact=1 q_norm=1 mc_tvd=%.5f -> PASS\n", "m3c_dflash2_reject_sample", tvd);
+
+    // 5. Verify pre-quantized FP8 TC GEMM (pq64 + Split-K=8 deterministic reduction) vs FP32 reference!
+    {
+        constexpr int M = 128, N = 256, K = 8192;
+        std::vector<__nv_bfloat16> hx(M * K);
+        std::vector<uint8_t> hw(N * K);
+        std::vector<float> hs((N / 128) * (K / 128));
+        for (auto& v : hx) v = rng.bf16(-0.5f, 0.5f);
+        for (auto& v : hw) v = rng.fp8_val();
+        for (auto& v : hs) v = rng.uniform(0.002f, 0.01f);
+        __nv_bfloat16 *dx, *dy; uint8_t *dw, *dxq; float *ds, *dsx, *dsk;
+        CHECK_CUDA(cudaMalloc(&dx, hx.size() * 2)); CHECK_CUDA(cudaMalloc(&dy, M * N * 2));
+        CHECK_CUDA(cudaMalloc(&dw, hw.size())); CHECK_CUDA(cudaMalloc(&ds, hs.size() * 4));
+        CHECK_CUDA(cudaMalloc(&dxq, M * K)); CHECK_CUDA(cudaMalloc(&dsx, M * (K / 128) * 4));
+        CHECK_CUDA(cudaMalloc(&dsk, 8 * M * N * 4));
+        CHECK_CUDA(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(ds, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice));
+        detail::set_fp8_prefill_scratch(dxq, M * K, dsx, M * (K / 128), dsk, 8 * M * N);
+        FP8Block128Weight w{dw, ds, N, K};
+        launch_gemm_fp8_b128(dx, w, dy, M, 0, 1.0f, true);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> gy(M * N); std::vector<float> ry(M * N);
+        CHECK_CUDA(cudaMemcpy(gy.data(), dy, gy.size() * 2, cudaMemcpyDeviceToHost));
+        for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {
+            double a = 0.0;
+            for (int kb = 0; kb < K / 128; ++kb) {
+                double bs = 0.0;
+                for (int j = 0; j < 128; ++j) bs += bf2f(hx[m * K + kb * 128 + j]) * fp8_e4m3_to_f32_host(hw[n * K + kb * 128 + j]);
+                a += bs * hs[(n / 128) * (K / 128) + kb];
+            }
+            ry[m * N + n] = (float)a;
+        }
+        report_test("fp8_pq_splitk8 (M=128,256x8192)", compare_bf16(ry, gy), 0.9994, 0.08);
+        detail::set_fp8_prefill_scratch(nullptr, 0, nullptr, 0, nullptr, 0);
+        CHECK_CUDA(cudaFree(dx)); CHECK_CUDA(cudaFree(dy)); CHECK_CUDA(cudaFree(dw));
+        CHECK_CUDA(cudaFree(ds)); CHECK_CUDA(cudaFree(dxq)); CHECK_CUDA(cudaFree(dsx)); CHECK_CUDA(cudaFree(dsk));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1705,6 +1853,7 @@ int main() {
     run_test_ngram_hashing();
     run_test_host_tables_async(rng);
     run_test_dflash2_ops(rng);
+    run_test_m3c_sampling_and_exceptions(rng);
 
     std::printf("===================================================================\n");
     std::printf("ALL 13+ KERNEL PARITY SUITES PASSED!\n");

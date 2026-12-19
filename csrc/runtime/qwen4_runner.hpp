@@ -140,7 +140,8 @@ private:
         StepTiming* timing,
         bool stop_on_eos,
         const std::vector<int64_t>* extra_stop_ids = nullptr,
-        const TokenCallback& on_token = nullptr);
+        const TokenCallback& on_token = nullptr,
+        const SamplingParams* sample_params = nullptr);
 
     int32_t sample_from_current_logits(const SamplingParams& params, uint64_t& rng_state);
 
@@ -250,6 +251,11 @@ private:
     float*         s_samp_part_vals_ = nullptr;
     int32_t*       h_samp_ids_ = nullptr;
     float*         h_samp_vals_ = nullptr;
+
+    // Pre-quantized FP8 TC prefill + deterministic Split-K scratchpad
+    uint8_t*       s_fp8_xq_ = nullptr;
+    float*         s_fp8_sx_ = nullptr;
+    float*         s_fp8_sk_ = nullptr;
 
     // DFlash2 scratch, aux taps, shortlist, and exact rollback buffers
     __nv_bfloat16* s_aux_hidden_ = nullptr;     // [max_prefill_chunk, 10240]

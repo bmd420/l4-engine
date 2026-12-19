@@ -14,6 +14,9 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <stdexcept>
+#include <string>
+
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -22,22 +25,46 @@
     do {                                                                                         \
         cudaError_t _err = (expr);                                                               \
         if (_err != cudaSuccess) {                                                               \
-            std::fprintf(stderr, "[l4-engine] CUDA Runtime Error at %s:%d (%s): %s\n", __FILE__, \
-                         __LINE__, #expr, cudaGetErrorString(_err));                             \
-            std::exit(1);                                                                        \
+            char _msg[512];                                                                      \
+            std::snprintf(_msg, sizeof(_msg),                                                    \
+                          "[l4-engine] CUDA Runtime Error at %s:%d (%s): %s",                    \
+                          __FILE__, __LINE__, #expr, cudaGetErrorString(_err));                  \
+            throw std::runtime_error(_msg);                                                      \
         }                                                                                        \
     } while (0)
 
-#define CHECK_CU(expr)                                                                          \
-    do {                                                                                        \
-        CUresult _res = (expr);                                                                 \
-        if (_res != CUDA_SUCCESS) {                                                             \
-            const char* _str = nullptr;                                                         \
-            cuGetErrorString(_res, &_str);                                                      \
-            std::fprintf(stderr, "[l4-engine] CUDA Driver Error at %s:%d (%s): %s (code %d)\n", \
-                         __FILE__, __LINE__, #expr, _str ? _str : "unknown", (int)_res);        \
-            std::exit(1);                                                                       \
-        }                                                                                       \
+#define CHECK_CUDA_WARN(expr)                                                                    \
+    do {                                                                                         \
+        cudaError_t _err = (expr);                                                               \
+        if (_err != cudaSuccess) {                                                               \
+            std::fprintf(stderr, "[l4-engine] CUDA Runtime Warning at %s:%d (%s): %s\n",         \
+                         __FILE__, __LINE__, #expr, cudaGetErrorString(_err));                   \
+        }                                                                                        \
+    } while (0)
+
+#define CHECK_CU(expr)                                                                           \
+    do {                                                                                         \
+        CUresult _res = (expr);                                                                  \
+        if (_res != CUDA_SUCCESS) {                                                              \
+            const char* _str = nullptr;                                                          \
+            cuGetErrorString(_res, &_str);                                                       \
+            char _msg[512];                                                                      \
+            std::snprintf(_msg, sizeof(_msg),                                                    \
+                          "[l4-engine] CUDA Driver Error at %s:%d (%s): %s (code %d)",           \
+                          __FILE__, __LINE__, #expr, _str ? _str : "unknown", (int)_res);        \
+            throw std::runtime_error(_msg);                                                      \
+        }                                                                                        \
+    } while (0)
+
+#define CHECK_CU_WARN(expr)                                                                      \
+    do {                                                                                         \
+        CUresult _res = (expr);                                                                  \
+        if (_res != CUDA_SUCCESS) {                                                              \
+            const char* _str = nullptr;                                                          \
+            cuGetErrorString(_res, &_str);                                                       \
+            std::fprintf(stderr, "[l4-engine] CUDA Driver Warning at %s:%d (%s): %s (code %d)\n",\
+                         __FILE__, __LINE__, #expr, _str ? _str : "unknown", (int)_res);         \
+        }                                                                                        \
     } while (0)
 
 namespace l4 {
@@ -279,16 +306,14 @@ public:
 #if defined(__linux__)
         void* p = ::mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) {
-            std::fprintf(stderr, "[l4-engine] HostBuffer mmap failed for %zu bytes\n", need);
-            std::exit(1);
+            throw std::runtime_error("[l4-engine] HostBuffer mmap failed for " + std::to_string(need) + " bytes");
         }
         ::madvise(p, need, MADV_HUGEPAGE);
         ptr_ = static_cast<T*>(p);
 #else
         ptr_ = static_cast<T*>(std::malloc(need));
         if (!ptr_) {
-            std::fprintf(stderr, "[l4-engine] HostBuffer malloc failed for %zu bytes\n", need);
-            std::exit(1);
+            throw std::runtime_error("[l4-engine] HostBuffer malloc failed for " + std::to_string(need) + " bytes");
         }
 #endif
         count_ = new_count;

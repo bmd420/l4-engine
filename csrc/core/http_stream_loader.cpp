@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -102,14 +104,13 @@ struct LibCurlApi {
                 if (a.dl) break;
             }
             if (!a.dl) {
-                std::fprintf(stderr, "[l4-engine] FATAL: could not dlopen libcurl.so.4 (%s)\n", ::dlerror());
-                std::exit(1);
+                throw std::runtime_error(std::string("[l4-engine] FATAL: could not dlopen libcurl.so.4 (") +
+                                         (::dlerror() ? ::dlerror() : "unknown") + ")");
             }
             auto sym = [&](const char* s) -> void* {
                 void* p = ::dlsym(a.dl, s);
                 if (!p) {
-                    std::fprintf(stderr, "[l4-engine] FATAL: missing symbol %s in libcurl\n", s);
-                    std::exit(1);
+                    throw std::runtime_error(std::string("[l4-engine] FATAL: missing symbol ") + s + " in libcurl");
                 }
                 return p;
             };
@@ -125,8 +126,7 @@ struct LibCurlApi {
             a.slist_free_all = reinterpret_cast<SlistFreeAllFn>(sym("curl_slist_free_all"));
             a.global_init(L4_CURL_GLOBAL_DEFAULT);
 #else
-            std::fprintf(stderr, "[l4-engine] FATAL: HTTP streaming loader requires Linux libcurl.so.4\n");
-            std::exit(1);
+            throw std::runtime_error("[l4-engine] FATAL: HTTP streaming loader requires Linux libcurl.so.4");
 #endif
             return a;
         }();
@@ -171,7 +171,44 @@ size_t curl_write_trampoline(char* ptr, size_t size, size_t nmemb, void* userdat
 struct CurlRespInfo {
     int curl_code = 0;
     long http_status = 0;
+    bool content_range_error = false;
 };
+
+static bool starts_with_ci(const char* buf, size_t n, const char* prefix) {
+    size_t plen = std::strlen(prefix);
+    if (n < plen) return false;
+    for (size_t i = 0; i < plen; ++i) {
+        if (std::tolower((unsigned char)buf[i]) != std::tolower((unsigned char)prefix[i])) return false;
+    }
+    return true;
+}
+
+static bool parse_content_range_bytes(const char* buf, size_t n, int64_t& out_start, int64_t& out_end) {
+    std::string line(buf, n);
+    size_t colon = line.find(':');
+    if (colon == std::string::npos) return false;
+    size_t pos = colon + 1;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    if (line.size() - pos < 6) return false;
+    if (!starts_with_ci(line.data() + pos, line.size() - pos, "bytes ")) return false;
+    pos += 6;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    const char* p = line.c_str() + pos;
+    char* ep = nullptr;
+    long long s0 = std::strtoll(p, &ep, 10);
+    if (ep == p || *ep != '-' || s0 < 0) return false;
+    p = ep + 1;
+    long long e0 = std::strtoll(p, &ep, 10);
+    if (ep == p || *ep != '/' || e0 < s0) return false;
+    p = ep + 1;
+    if (*p != '*') {
+        long long tot = std::strtoll(p, &ep, 10);
+        if (ep == p || tot <= e0) return false;
+    }
+    out_start = (int64_t)s0;
+    out_end = (int64_t)e0;
+    return true;
+}
 
 CurlRespInfo curl_get_with_redirects(
     void* handle,
@@ -180,7 +217,10 @@ CurlRespInfo curl_get_with_redirects(
     int64_t range_start,
     int64_t range_end_inclusive,
     ChunkCallback cb,
-    void* userdata)
+    void* userdata,
+    bool strict_exact_end = true,
+    long low_speed_limit_bps = 1024L,
+    long low_speed_time_s = 30L)
 {
     const auto& api = LibCurlApi::get();
     const std::string initial_origin = extract_origin(initial_url);
@@ -196,8 +236,8 @@ CurlRespInfo curl_get_with_redirects(
         api.easy_setopt(handle, L4_CURLOPT_FOLLOWLOCATION, 0L);
         api.easy_setopt(handle, L4_CURLOPT_NOSIGNAL, 1L);
         api.easy_setopt(handle, L4_CURLOPT_CONNECTTIMEOUT, 30L);
-        api.easy_setopt(handle, L4_CURLOPT_LOW_SPEED_LIMIT, 1024L);
-        api.easy_setopt(handle, L4_CURLOPT_LOW_SPEED_TIME, 30L);
+        api.easy_setopt(handle, L4_CURLOPT_LOW_SPEED_LIMIT, low_speed_limit_bps);
+        api.easy_setopt(handle, L4_CURLOPT_LOW_SPEED_TIME, low_speed_time_s);
         api.easy_setopt(handle, L4_CURLOPT_TCP_KEEPALIVE, 1L);
         api.easy_setopt(handle, L4_CURLOPT_BUFFERSIZE, 512L * 1024L);
         api.easy_setopt(handle, L4_CURLOPT_USERAGENT, "l4-engine/0.3");
@@ -210,18 +250,28 @@ CurlRespInfo curl_get_with_redirects(
         if (hdrs) api.easy_setopt(handle, L4_CURLOPT_HTTPHEADER, hdrs);
         if (!range_hdr.empty()) api.easy_setopt(handle, L4_CURLOPT_RANGE, range_hdr.c_str());
 
-        // Inspect status inside header callback? Even cleaner: on 3xx redirects, the body is tiny/empty;
-        // detect 3xx after perform? Wait: if we stream directly into cb, a 302 HTML body would pollute cb!
-        // Use a tiny header callback to set `br.discard = true` whenever HTTP status is not 200/206!
+        // Keep discard=true until the end-of-headers blank line so HTTP 206 Content-Range offsets
+        // are strictly validated BEFORE a single payload byte reaches the consumer callback!
         struct StatusBridge {
             CurlWriteBridge write_br;
             long status = 0;
             bool require_206 = false;
+            bool has_range = false;
+            bool strict_end = true;
+            int64_t req_start = -1;
+            int64_t req_end = -1;
+            bool saw_content_range = false;
+            bool cr_ok = false;
+            bool cr_err = false;
         } sb;
         sb.write_br.cb = cb;
         sb.write_br.ud = userdata;
-        sb.write_br.discard = true; // enable only after seeing expected 200/206 status!
+        sb.write_br.discard = true;
         sb.require_206 = (range_start > 0);
+        sb.has_range = (range_start >= 0 && range_end_inclusive >= range_start);
+        sb.strict_end = strict_exact_end;
+        sb.req_start = range_start;
+        sb.req_end = range_end_inclusive;
 
         auto hdr_fn = +[](char* buf, size_t sz, size_t nm, void* ud) -> size_t {
             size_t n = sz * nm;
@@ -229,9 +279,35 @@ CurlRespInfo curl_get_with_redirects(
             if (n >= 12 && std::memcmp(buf, "HTTP/", 5) == 0) {
                 const char* sp = static_cast<const char*>(std::memchr(buf, ' ', n));
                 if (sp && (sp + 4) <= buf + n) {
-                    long code = std::strtol(sp + 1, nullptr, 10);
-                    s->status = code;
-                    s->write_br.discard = s->require_206 ? (code != 206) : !(code == 200 || code == 206);
+                    s->status = std::strtol(sp + 1, nullptr, 10);
+                    s->write_br.discard = true;
+                    s->saw_content_range = false;
+                    s->cr_ok = false;
+                    s->cr_err = false;
+                }
+            } else if (starts_with_ci(buf, n, "content-range:")) {
+                int64_t cr_s = -1, cr_e = -1;
+                s->saw_content_range = true;
+                if (parse_content_range_bytes(buf, n, cr_s, cr_e)) {
+                    bool start_ok = !s->has_range || (cr_s == s->req_start);
+                    bool end_ok = !s->has_range || (s->strict_end ? (cr_e == s->req_end) : (cr_e >= cr_s && cr_e <= s->req_end));
+                    s->cr_ok = start_ok && end_ok;
+                } else {
+                    s->cr_ok = false;
+                }
+            } else if (n <= 2 && (n == 0 || buf[0] == '\r' || buf[0] == '\n')) {
+                bool status_ok = s->require_206 ? (s->status == 206) : (s->status == 200 || s->status == 206);
+                if (status_ok && s->status == 206 && s->has_range) {
+                    if (!s->saw_content_range || !s->cr_ok) {
+                        s->cr_err = true;
+                        s->write_br.discard = true;
+                    } else {
+                        s->write_br.discard = false;
+                    }
+                } else if (status_ok) {
+                    s->write_br.discard = false;
+                } else {
+                    s->write_br.discard = true;
                 }
             }
             return n;
@@ -254,16 +330,16 @@ CurlRespInfo curl_get_with_redirects(
         if (hdrs) api.slist_free_all(hdrs);
 
         if (rc != 0) {
-            return {rc, http_code};
+            return {rc, http_code, sb.cr_err};
         }
         if ((http_code == 301 || http_code == 302 || http_code == 303 || http_code == 307 || http_code == 308) &&
             !next_url.empty()) {
             cur_url = next_url;
             continue;
         }
-        return {0, http_code};
+        return {0, http_code, sb.cr_err};
     }
-    return {47 /* CURLE_TOO_MANY_REDIRECTS */, 302};
+    return {47 /* CURLE_TOO_MANY_REDIRECTS */, 302, false};
 }
 
 // Per-worker async GPU DMA & streaming FP8 quantization context
@@ -294,19 +370,18 @@ struct WorkerContext {
         }
         curl = LibCurlApi::get().easy_init();
         if (!curl) {
-            std::fprintf(stderr, "[l4-engine] FATAL: curl_easy_init() failed\n");
-            std::exit(1);
+            throw std::runtime_error("[l4-engine] FATAL: curl_easy_init() failed");
         }
     }
 
     void release() {
-        if (stream) CHECK_CUDA(cudaStreamSynchronize(stream));
+        if (stream) CHECK_CUDA_WARN(cudaStreamSynchronize(stream));
         if (curl) { LibCurlApi::get().easy_cleanup(curl); curl = nullptr; }
         for (int i = 0; i < 2; ++i) {
-            if (done[i]) { CHECK_CUDA(cudaEventDestroy(done[i])); done[i] = nullptr; }
-            if (pinned[i]) { CHECK_CUDA(cudaFreeHost(pinned[i])); pinned[i] = nullptr; }
+            if (done[i]) { CHECK_CUDA_WARN(cudaEventDestroy(done[i])); done[i] = nullptr; }
+            if (pinned[i]) { CHECK_CUDA_WARN(cudaFreeHost(pinned[i])); pinned[i] = nullptr; }
         }
-        if (stream) { CHECK_CUDA(cudaStreamDestroy(stream)); stream = nullptr; }
+        if (stream) { CHECK_CUDA_WARN(cudaStreamDestroy(stream)); stream = nullptr; }
     }
 
     void flush_gpu_raw() {
@@ -547,8 +622,7 @@ long http_fetch_bytes(
     const std::string tok = effective_token(hf_token);
     void* handle = api.easy_init();
     if (!handle) {
-        std::fprintf(stderr, "[l4-engine] FATAL: curl_easy_init() failed\n");
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] FATAL: curl_easy_init() failed");
     }
 
     auto cb = +[](const uint8_t* data, size_t n, void* ud) -> size_t {
@@ -560,8 +634,8 @@ long http_fetch_bytes(
     CurlRespInfo res{};
     for (int attempt = 1; attempt <= 5; ++attempt) {
         out_bytes.clear();
-        res = curl_get_with_redirects(handle, url, tok, range_start, range_end_inclusive, cb, &out_bytes);
-        if (res.curl_code == 0 && (res.http_status == 200 || res.http_status == 206)) {
+        res = curl_get_with_redirects(handle, url, tok, range_start, range_end_inclusive, cb, &out_bytes, /*strict_exact_end=*/false);
+        if (res.curl_code == 0 && !res.content_range_error && (res.http_status == 200 || res.http_status == 206)) {
             api.easy_cleanup(handle);
             return res.http_status;
         }
@@ -569,16 +643,18 @@ long http_fetch_bytes(
             api.easy_cleanup(handle);
             return 404;
         }
-        if (res.curl_code == 0 && (res.http_status == 401 || res.http_status == 403 || res.http_status == 404)) {
-            break; // non-retryable auth/not-found
+        if (res.curl_code == 0 && (res.http_status == 401 || res.http_status == 403 || res.http_status == 404 || res.content_range_error)) {
+            break; // non-retryable auth/not-found/invalid Content-Range
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
     }
 
     api.easy_cleanup(handle);
-    std::fprintf(stderr, "[l4-engine] HTTP GET failed for %s (curl=%d [%s], http=%ld)\n",
-                 url.c_str(), res.curl_code, api.easy_strerror(res.curl_code), res.http_status);
-    std::exit(1);
+    throw std::runtime_error(
+        "[l4-engine] HTTP GET failed for " + url +
+        " (curl=" + std::to_string(res.curl_code) + " [" + api.easy_strerror(res.curl_code) +
+        "], http=" + std::to_string(res.http_status) +
+        (res.content_range_error ? ", bad Content-Range" : "") + ")");
 }
 
 std::vector<std::string> parse_safetensors_index_shards(const std::vector<uint8_t>& index_json) {
@@ -608,16 +684,14 @@ std::vector<std::string> parse_safetensors_index_shards(const std::vector<uint8_
         if (std::memcmp(q, key, key_len) == 0) { found = q + key_len; break; }
     }
     if (!found) {
-        std::fprintf(stderr, "[l4-engine] model.safetensors.index.json missing weight_map\n");
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] model.safetensors.index.json missing weight_map");
     }
     p = found;
     skip_ws();
     if (p < end && *p == ':') ++p;
     skip_ws();
     if (p >= end || *p != '{') {
-        std::fprintf(stderr, "[l4-engine] malformed weight_map in index.json\n");
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] malformed weight_map in index.json");
     }
     ++p;
 
@@ -647,15 +721,12 @@ SafetensorsShard fetch_remote_safetensors_header(
     std::vector<uint8_t> buf;
     http_fetch_bytes(shard_url, hf_token, 0, INITIAL_PROBE - 1, buf, false);
     if (buf.size() < 8) {
-        std::fprintf(stderr, "[l4-engine] Remote shard too short (<8B): %s\n", shard_label.c_str());
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] Remote shard too short (<8B): " + shard_label);
     }
     uint64_t header_len = 0;
     std::memcpy(&header_len, buf.data(), 8);
     if (header_len == 0 || header_len > 256ULL * 1024 * 1024) {
-        std::fprintf(stderr, "[l4-engine] Invalid remote header_len (%llu) in %s\n",
-                     (unsigned long long)header_len, shard_label.c_str());
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] Invalid remote header_len (" + std::to_string(header_len) + ") in " + shard_label);
     }
     const size_t total_hdr = 8 + (size_t)header_len;
     if (buf.size() < total_hdr) {
@@ -664,9 +735,8 @@ SafetensorsShard fetch_remote_safetensors_header(
         buf.insert(buf.end(), tail.begin(), tail.end());
     }
     if (buf.size() < total_hdr) {
-        std::fprintf(stderr, "[l4-engine] Truncated remote header in %s (%zu < %zu)\n",
-                     shard_label.c_str(), buf.size(), total_hdr);
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] Truncated remote header in " + shard_label +
+                                 " (" + std::to_string(buf.size()) + " < " + std::to_string(total_hdr) + ")");
     }
     return parse_safetensors_header_bytes(
         reinterpret_cast<const char*>(buf.data() + 8), (size_t)header_len, total_hdr, shard_label);
@@ -776,61 +846,93 @@ HttpStreamStats execute_http_stream_segments(
 
     auto worker_fn = [&](int wid) {
         WorkerContext wk;
-        wk.init();
+        struct ScopeGuard {
+            WorkerContext& w;
+            ~ScopeGuard() { w.release(); }
+        } guard{wk};
 
-        while (!failed.load(std::memory_order_relaxed)) {
-            size_t idx = next_seg.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= segments.size()) break;
+        try {
+            wk.init();
 
-            const auto& seg = segments[idx];
-            SegmentConsumer cons;
-            cons.wk = &wk;
-            cons.seg = &seg;
-            cons.cur_abs = seg.abs_start;
-            cons.t_idx = 0;
-            cons.global_dl_bytes = &dl_bytes;
+            while (!failed.load(std::memory_order_relaxed)) {
+                size_t idx = next_seg.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= segments.size()) break;
 
-            auto chunk_cb = +[](const uint8_t* data, size_t n, void* ud) -> size_t {
-                return static_cast<SegmentConsumer*>(ud)->consume(data, n);
-            };
+                const auto& seg = segments[idx];
+                SegmentConsumer cons;
+                cons.wk = &wk;
+                cons.seg = &seg;
+                cons.cur_abs = seg.abs_start;
+                cons.t_idx = 0;
+                cons.global_dl_bytes = &dl_bytes;
 
-            bool ok = false;
-            std::string last_err;
-            for (int attempt = 1; attempt <= 6; ++attempt) {
-                if (cons.cur_abs >= seg.abs_end) { ok = true; break; }
-                CurlRespInfo res = curl_get_with_redirects(
-                    wk.curl, seg.url, tok,
-                    (int64_t)cons.cur_abs, (int64_t)(seg.abs_end - 1),
-                    chunk_cb, &cons);
-                if (res.curl_code == 0 &&
-                    ((cons.cur_abs > 0 && res.http_status == 206) || (cons.cur_abs == 0 && (res.http_status == 206 || res.http_status == 200))) &&
-                    cons.cur_abs == seg.abs_end) {
-                    ok = true;
+                auto chunk_cb = +[](const uint8_t* data, size_t n, void* ud) -> size_t {
+                    return static_cast<SegmentConsumer*>(ud)->consume(data, n);
+                };
+
+                bool ok = false;
+                std::string last_err;
+                for (int attempt = 1; attempt <= 6; ++attempt) {
+                    if (cons.cur_abs >= seg.abs_end) { ok = true; break; }
+                    // Detect throttled/stalled CDN tail sockets quickly on early attempts (resuming at
+                    // cons.cur_abs on a brand-new TCP/TLS handle), then relax for genuinely slow links.
+                    const long ls_limit = (attempt <= 2) ? (1024L * 1024L)
+                                        : (attempt <= 4) ? (256L * 1024L)
+                                                         : 1024L;
+                    const long ls_time  = (attempt <= 2) ? 8L
+                                        : (attempt <= 4) ? 15L
+                                                         : 30L;
+                    CurlRespInfo res = curl_get_with_redirects(
+                        wk.curl, seg.url, tok,
+                        (int64_t)cons.cur_abs, (int64_t)(seg.abs_end - 1),
+                        chunk_cb, &cons, /*strict_exact_end=*/true,
+                        ls_limit, ls_time);
+                    if (res.curl_code == 0 && !res.content_range_error &&
+                        ((cons.cur_abs > 0 && res.http_status == 206) || (cons.cur_abs == 0 && (res.http_status == 206 || res.http_status == 200))) &&
+                        cons.cur_abs == seg.abs_end) {
+                        ok = true;
+                        break;
+                    }
+                    last_err = seg.shard_name + " range [" + std::to_string(cons.cur_abs) + ".." +
+                               std::to_string(seg.abs_end) + "] curl=" + std::to_string(res.curl_code) +
+                               " (" + LibCurlApi::get().easy_strerror(res.curl_code) +
+                               ") http=" + std::to_string(res.http_status) +
+                               (res.content_range_error ? " [Content-Range mismatch]" : "");
+                    if (res.curl_code == 0 && (res.http_status == 401 || res.http_status == 403 || res.http_status == 404 || res.content_range_error)) {
+                        break;
+                    }
+                    if (verbose) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        std::printf("[%s] Retry %d/6 %s (fresh socket)\n", log_tag, attempt, last_err.c_str());
+                        std::fflush(stdout);
+                    }
+                    // Recreate the curl easy handle so retry opens a fresh TCP/TLS connection
+                    // (escaping throttled CDN edge sockets) without needing unverified CURLOPT flags.
+                    if (wk.curl) LibCurlApi::get().easy_cleanup(wk.curl);
+                    wk.curl = LibCurlApi::get().easy_init();
+                    if (!wk.curl) {
+                        last_err = "curl_easy_init() failed during retry";
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
+                }
+
+                if (!ok) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (err_msg.empty()) err_msg = last_err;
+                    failed.store(true, std::memory_order_relaxed);
                     break;
                 }
-                last_err = seg.shard_name + " range [" + std::to_string(cons.cur_abs) + ".." +
-                           std::to_string(seg.abs_end) + "] curl=" + std::to_string(res.curl_code) +
-                           " (" + LibCurlApi::get().easy_strerror(res.curl_code) +
-                           ") http=" + std::to_string(res.http_status);
-                if (res.curl_code == 0 && (res.http_status == 401 || res.http_status == 403 || res.http_status == 404)) {
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
+                per_gpu_bytes[wid] += cons.gpu_bytes_uploaded;
+                per_gpu_tensors[wid] += cons.gpu_tensors_done;
+                per_host_tensors[wid] += cons.host_tensors_done;
+                segs_done.fetch_add(1, std::memory_order_relaxed);
             }
-
-            if (!ok) {
-                std::lock_guard<std::mutex> lk(err_mu);
-                if (err_msg.empty()) err_msg = last_err;
-                failed.store(true, std::memory_order_relaxed);
-                break;
-            }
-            per_gpu_bytes[wid] += cons.gpu_bytes_uploaded;
-            per_gpu_tensors[wid] += cons.gpu_tensors_done;
-            per_host_tensors[wid] += cons.host_tensors_done;
-            segs_done.fetch_add(1, std::memory_order_relaxed);
+        } catch (const std::exception& exc) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (err_msg.empty()) err_msg = exc.what();
+            failed.store(true, std::memory_order_relaxed);
         }
-
-        wk.release();
     };
 
     std::vector<std::thread> pool;
@@ -842,8 +944,7 @@ HttpStreamStats execute_http_stream_segments(
     if (prog_thread.joinable()) prog_thread.join();
 
     if (failed.load()) {
-        std::fprintf(stderr, "[%s] FATAL stream error: %s\n", log_tag, err_msg.c_str());
-        std::exit(1);
+        throw std::runtime_error(std::string("[") + log_tag + "] stream error: " + err_msg);
     }
 
     stats.bytes_downloaded = dl_bytes.load();

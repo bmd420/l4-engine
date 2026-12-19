@@ -12,7 +12,7 @@ from .engine import DEFAULT_DFLASH2_REPO, DEFAULT_MODEL_REPO, EngineConfig, Gene
 from .server import create_server, serve, serve_in_background
 from .tokenizer import Qwen4Tokenizer, StreamingDetokenizer, split_thinking
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "DEFAULT_DFLASH2_REPO",

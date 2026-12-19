@@ -41,9 +41,10 @@ struct JsonCursor {
     void expect(char c) {
         skip_ws();
         if (p >= end || *p != c) {
-            std::fprintf(stderr, "[l4-engine] Safetensors JSON parse error: expected '%c' got '%c'\n",
-                         c, p < end ? *p : '?');
-            std::exit(1);
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "[l4-engine] Safetensors JSON parse error: expected '%c' got '%c'",
+                          c, p < end ? *p : '?');
+            throw std::runtime_error(msg);
         }
         ++p;
     }
@@ -257,15 +258,13 @@ SafetensorsShard parse_safetensors_header_bytes(
 SafetensorsShard parse_safetensors_header(const std::string& filepath) {
     std::ifstream f(filepath, std::ios::binary);
     if (!f) {
-        std::fprintf(stderr, "[l4-engine] Failed to open safetensors shard: %s\n", filepath.c_str());
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] Failed to open safetensors shard: " + filepath);
     }
     uint64_t header_len = 0;
     f.read(reinterpret_cast<char*>(&header_len), 8);
     if (!f || header_len == 0 || header_len > 256ULL * 1024 * 1024) {
-        std::fprintf(stderr, "[l4-engine] Invalid safetensors header length (%llu) in %s\n",
-                     (unsigned long long)header_len, filepath.c_str());
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] Invalid safetensors header length (" +
+                                 std::to_string(header_len) + ") in " + filepath);
     }
     std::string hdr(header_len, '\0');
     f.read(hdr.data(), (std::streamsize)header_len);
@@ -598,9 +597,8 @@ void load_qwen4_safetensors_http(
         std::fflush(stdout);
     }
     if (st.gpu_tensors < expected_gpu) {
-        std::fprintf(stderr, "[l4-engine] ERROR: Streamed only %zu GPU tensors, expected at least %zu!\n",
-                     st.gpu_tensors, expected_gpu);
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] ERROR: Streamed only " + std::to_string(st.gpu_tensors) +
+                                 " GPU tensors, expected at least " + std::to_string(expected_gpu) + "!");
     }
 }
 
@@ -636,8 +634,7 @@ void load_qwen4_safetensors(
     }
     std::sort(shard_paths.begin(), shard_paths.end());
     if (shard_paths.empty()) {
-        std::fprintf(stderr, "[l4-engine] No .safetensors files found in %s\n", model_dir.c_str());
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] No .safetensors files found in " + model_dir);
     }
 
     // Prepare host buffers
@@ -680,9 +677,10 @@ void load_qwen4_safetensors(
     auto upload_bf16_as_fp8_b128 = [&](FP8Block128Weight& dst, const uint8_t* raw, size_t nbytes) {
         const int N = dst.N, K = dst.K;
         if (nbytes != (size_t)N * K * 2) {
-            std::fprintf(stderr, "[l4-engine] FP8 mHC quant size mismatch: got %zu expected %zu\n",
-                         nbytes, (size_t)N * K * 2);
-            std::exit(1);
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "[l4-engine] FP8 mHC quant size mismatch: got %zu expected %zu",
+                          nbytes, (size_t)N * K * 2);
+            throw std::runtime_error(msg);
         }
         const int n_blks = (N + 127) / 128;
         const int k_blks = (K + 127) / 128;
@@ -760,8 +758,7 @@ void load_qwen4_safetensors(
 
         MappedFile mf;
         if (!mf.open(shard.filepath)) {
-            std::fprintf(stderr, "[l4-engine] Failed to mmap %s\n", shard.filepath.c_str());
-            std::exit(1);
+            throw std::runtime_error("[l4-engine] Failed to mmap " + shard.filepath);
         }
 
         // Collect all keys in file-offset order so disk/page reads are strictly sequential!
@@ -1073,9 +1070,8 @@ void load_qwen4_safetensors(
         std::fflush(stdout);
     }
     if (loaded_gpu_tensors < expected_gpu) {
-        std::fprintf(stderr, "[l4-engine] ERROR: Loaded only %zu GPU tensors, expected at least %zu!\n",
-                     loaded_gpu_tensors, expected_gpu);
-        std::exit(1);
+        throw std::runtime_error("[l4-engine] ERROR: Loaded only " + std::to_string(loaded_gpu_tensors) +
+                                 " GPU tensors, expected at least " + std::to_string(expected_gpu) + "!");
     }
 }
 

@@ -570,6 +570,238 @@ __global__ void fp8_b128_mma_gemm_kernel(
     }
 }
 
+// Pre-quantize BF16 activations X[M, K] -> FP8 E4M3 Xq[M, K] + Sx[M, K/128] ONCE per GEMM call
+// (eliminates 4x-128x redundant BF16->FP8 conversions across N-tiles!).
+__global__ void fp8_quant_x_b128_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    uint8_t* __restrict__ Xq,
+    float* __restrict__ Sx,
+    int M, int K)
+{
+    const int kb = blockIdx.x;
+    const int m = blockIdx.y;
+    const int lane = threadIdx.x; // 0..31 -> 4 elems each = 128
+    const int k0 = (kb << 7) + (lane << 2);
+    const uint2 v = *reinterpret_cast<const uint2*>(X + (size_t)m * K + k0);
+    const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&v);
+    float2 f0 = __bfloat1622float2(bp[0]);
+    float2 f1 = __bfloat1622float2(bp[1]);
+    float am = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
+    }
+    const float sc = (am > 0.0f) ? (am * (1.0f / 448.0f)) : 1.0f;
+    const float inv = 1.0f / sc;
+    if (lane == 0) Sx[(size_t)m * (K >> 7) + kb] = sc;
+    const uint32_t pk =
+        ((uint32_t)f32_to_fp8_e4m3_dev(f0.x * inv)) |
+        ((uint32_t)f32_to_fp8_e4m3_dev(f0.y * inv) << 8) |
+        ((uint32_t)f32_to_fp8_e4m3_dev(f1.x * inv) << 16) |
+        ((uint32_t)f32_to_fp8_e4m3_dev(f1.y * inv) << 24);
+    *reinterpret_cast<uint32_t*>(Xq + (size_t)m * K + k0) = pk;
+}
+
+// Double-buffered uint4 pre-quantized FP8 E4M3 Tensor Core GEMM (m16n8k32, BK=128) with deterministic Split-K!
+// 1.3x-3.3x faster on standard Qwen4 shapes; 5.82x faster on mhc_d [256x8192] (44.88 -> 7.71 ms)!
+template <int SPLIT_K>
+__global__ void fp8_b128_pq_mma_64x64_kernel(
+    const uint8_t* __restrict__ Xq,
+    const float* __restrict__ Sx,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ scale_inv,
+    __nv_bfloat16* __restrict__ Y,
+    float* __restrict__ Y_part, // [SPLIT_K, M, N] when SPLIT_K > 1
+    int M, int N, int K, float scale_out)
+{
+    constexpr int BM = 64, BN = 64, BK = 128;
+    constexpr int STR = BK + 16; // 144 B
+    constexpr int NT = 128;      // 4 warps (2x2 tiles of 32x32)
+    __shared__ alignas(16) uint8_t As[2][BM * STR];
+    __shared__ alignas(16) uint8_t Bs[2][BN * STR];
+    __shared__ float sx_s[2][BM];
+
+    const int cta_n = blockIdx.x * BN;
+    const int cta_m = blockIdx.y * BM;
+    const int sk_id = blockIdx.z;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int group_id = lane_id >> 2;
+    const int tid = lane_id & 3;
+    const int wm = (warp_id >> 1) * 32;
+    const int wn = (warp_id & 1) * 32;
+    const int k_blks = K >> 7;
+    const int kb_per = (k_blks + SPLIT_K - 1) / SPLIT_K;
+    const int kb_start = sk_id * kb_per;
+    const int kb_end = min(k_blks, kb_start + kb_per);
+    const int n_blk = cta_n >> 7;
+
+    float d[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            d[i][j][0] = d[i][j][1] = d[i][j][2] = d[i][j][3] = 0.0f;
+
+    if (kb_start < kb_end) {
+        auto load_stage = [&](int buf, int kb) {
+            const int k0 = kb << 7;
+            for (int idx = threadIdx.x; idx < BM * (BK / 16); idx += NT) {
+                int r = idx >> 3;
+                int c16 = (idx & 7) << 4;
+                int gm = cta_m + r;
+                uint4 v = (gm < M) ? *reinterpret_cast<const uint4*>(Xq + (size_t)gm * K + k0 + c16)
+                                   : make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(As[buf] + r * STR + c16) = v;
+            }
+            for (int idx = threadIdx.x; idx < BN * (BK / 16); idx += NT) {
+                int r = idx >> 3;
+                int c16 = (idx & 7) << 4;
+                int gn = cta_n + r;
+                uint4 v = (gn < N) ? *reinterpret_cast<const uint4*>(W + (size_t)gn * K + k0 + c16)
+                                   : make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(Bs[buf] + r * STR + c16) = v;
+            }
+            if (threadIdx.x < BM) {
+                int gm = cta_m + threadIdx.x;
+                sx_s[buf][threadIdx.x] = (gm < M) ? Sx[(size_t)gm * k_blks + kb] : 0.0f;
+            }
+        };
+
+        load_stage(0, kb_start);
+        __syncthreads();
+
+        for (int kb = kb_start; kb < kb_end; ++kb) {
+            const int cur = (kb - kb_start) & 1;
+            const int nxt = cur ^ 1;
+            if (kb + 1 < kb_end) load_stage(nxt, kb + 1);
+
+            const float w_scale = scale_inv[(size_t)n_blk * k_blks + kb];
+            float b_acc[2][4][4];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    b_acc[i][j][0] = b_acc[i][j][1] = b_acc[i][j][2] = b_acc[i][j][3] = 0.0f;
+
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int ko = ks * 32;
+                uint32_t af[2][4];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int r0 = wm + mi * 16 + group_id;
+                    int r1 = r0 + 8;
+                    af[mi][0] = *reinterpret_cast<const uint32_t*>(As[cur] + r0 * STR + ko + tid * 4);
+                    af[mi][1] = *reinterpret_cast<const uint32_t*>(As[cur] + r1 * STR + ko + tid * 4);
+                    af[mi][2] = *reinterpret_cast<const uint32_t*>(As[cur] + r0 * STR + ko + tid * 4 + 16);
+                    af[mi][3] = *reinterpret_cast<const uint32_t*>(As[cur] + r1 * STR + ko + tid * 4 + 16);
+                }
+                #pragma unroll
+                for (int nj = 0; nj < 4; ++nj) {
+                    int nr = wn + nj * 8 + group_id;
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(Bs[cur] + nr * STR + ko + tid * 4);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(Bs[cur] + nr * STR + ko + tid * 4 + 16);
+                    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(b_acc[mi][nj][0]), "+f"(b_acc[mi][nj][1]),
+                              "+f"(b_acc[mi][nj][2]), "+f"(b_acc[mi][nj][3])
+                            : "r"(af[mi][0]), "r"(af[mi][1]), "r"(af[mi][2]), "r"(af[mi][3]),
+                              "r"(b0), "r"(b1));
+                    }
+                }
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const float sc0 = sx_s[cur][wm + mi * 16 + group_id] * w_scale;
+                const float sc1 = sx_s[cur][wm + mi * 16 + group_id + 8] * w_scale;
+                #pragma unroll
+                for (int nj = 0; nj < 4; ++nj) {
+                    d[mi][nj][0] += b_acc[mi][nj][0] * sc0;
+                    d[mi][nj][1] += b_acc[mi][nj][1] * sc0;
+                    d[mi][nj][2] += b_acc[mi][nj][2] * sc1;
+                    d[mi][nj][3] += b_acc[mi][nj][3] * sc1;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = cta_m + wm + mi * 16 + group_id;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int nj = 0; nj < 4; ++nj) {
+            const int c0 = cta_n + wn + nj * 8 + tid * 2;
+            const int c1 = c0 + 1;
+            if constexpr (SPLIT_K > 1) {
+                const size_t base = (size_t)sk_id * M * N;
+                if (r0 < M) {
+                    if (c0 < N) Y_part[base + (size_t)r0 * N + c0] = d[mi][nj][0] * scale_out;
+                    if (c1 < N) Y_part[base + (size_t)r0 * N + c1] = d[mi][nj][1] * scale_out;
+                }
+                if (r1 < M) {
+                    if (c0 < N) Y_part[base + (size_t)r1 * N + c0] = d[mi][nj][2] * scale_out;
+                    if (c1 < N) Y_part[base + (size_t)r1 * N + c1] = d[mi][nj][3] * scale_out;
+                }
+            } else {
+                if (r0 < M) {
+                    if (c0 < N) Y[(size_t)r0 * N + c0] = __float2bfloat16(d[mi][nj][0] * scale_out);
+                    if (c1 < N) Y[(size_t)r0 * N + c1] = __float2bfloat16(d[mi][nj][1] * scale_out);
+                }
+                if (r1 < M) {
+                    if (c0 < N) Y[(size_t)r1 * N + c0] = __float2bfloat16(d[mi][nj][2] * scale_out);
+                    if (c1 < N) Y[(size_t)r1 * N + c1] = __float2bfloat16(d[mi][nj][3] * scale_out);
+                }
+            }
+        }
+    }
+}
+
+template <int SPLIT_K>
+__global__ void fp8_reduce_splitk_bf16_kernel(
+    const float* __restrict__ Y_part,
+    __nv_bfloat16* __restrict__ Y,
+    int mn)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= mn) return;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < SPLIT_K; ++s) acc += Y_part[(size_t)s * mn + i];
+    Y[i] = __float2bfloat16(acc);
+}
+
+// Optional static slab scratch for pre-quantized FP8 TC prefill (set once in Qwen4Runner::load()).
+struct FP8PrefillScratch {
+    uint8_t* xq = nullptr;
+    float* sx = nullptr;
+    float* splitk = nullptr;
+    size_t xq_cap = 0;
+    size_t sx_cap = 0;
+    size_t splitk_cap = 0;
+};
+
+inline FP8PrefillScratch& fp8_prefill_scratch() {
+    static FP8PrefillScratch s;
+    return s;
+}
+
+inline void set_fp8_prefill_scratch(
+    uint8_t* xq, size_t xq_cap,
+    float* sx, size_t sx_cap,
+    float* splitk, size_t splitk_cap)
+{
+    auto& s = fp8_prefill_scratch();
+    s.xq = xq; s.xq_cap = xq_cap;
+    s.sx = sx; s.sx_cap = sx_cap;
+    s.splitk = splitk; s.splitk_cap = splitk_cap;
+}
+
 } // namespace detail
 
 inline void launch_gemm_fp8_b128(
@@ -610,11 +842,35 @@ inline void launch_gemm_fp8_b128(
             }
         }
     } else {
-        dim3 grid((W.N + 63) / 64, (M + 63) / 64);
-        if (use_fp8_tc && (W.K % 128 == 0)) {
+        auto& sc = detail::fp8_prefill_scratch();
+        const size_t need_xq = (size_t)M * W.K;
+        const size_t need_sx = (size_t)M * (W.K >> 7);
+        if (use_fp8_tc && (W.K % 128 == 0) && sc.xq && sc.sx && need_xq <= sc.xq_cap && need_sx <= sc.sx_cap) {
+            detail::fp8_quant_x_b128_kernel<<<dim3(W.K >> 7, M), 32, 0, stream>>>(X, sc.xq, sc.sx, M, W.K);
+            CHECK_CUDA(cudaGetLastError());
+            const int gn = (W.N + 63) / 64;
+            const int gm = (M + 63) / 64;
+            const size_t mn = (size_t)M * W.N;
+            if (W.N <= 512 && W.K >= 8192 && sc.splitk && (mn * 8) <= sc.splitk_cap) {
+                detail::fp8_b128_pq_mma_64x64_kernel<8><<<dim3(gn, gm, 8), 128, 0, stream>>>(
+                    sc.xq, sc.sx, W.w, W.scale_inv, Y, sc.splitk, M, W.N, W.K, scale_out);
+                CHECK_CUDA(cudaGetLastError());
+                detail::fp8_reduce_splitk_bf16_kernel<8><<<(int)((mn + 255) / 256), 256, 0, stream>>>(sc.splitk, Y, (int)mn);
+            } else if (W.N <= 512 && W.K >= 2048 && sc.splitk && (mn * 4) <= sc.splitk_cap) {
+                detail::fp8_b128_pq_mma_64x64_kernel<4><<<dim3(gn, gm, 4), 128, 0, stream>>>(
+                    sc.xq, sc.sx, W.w, W.scale_inv, Y, sc.splitk, M, W.N, W.K, scale_out);
+                CHECK_CUDA(cudaGetLastError());
+                detail::fp8_reduce_splitk_bf16_kernel<4><<<(int)((mn + 255) / 256), 256, 0, stream>>>(sc.splitk, Y, (int)mn);
+            } else {
+                detail::fp8_b128_pq_mma_64x64_kernel<1><<<dim3(gn, gm, 1), 128, 0, stream>>>(
+                    sc.xq, sc.sx, W.w, W.scale_inv, Y, nullptr, M, W.N, W.K, scale_out);
+            }
+        } else if (use_fp8_tc && (W.K % 128 == 0)) {
+            dim3 grid((W.N + 63) / 64, (M + 63) / 64);
             detail::fp8_b128_mma_e4m3_gemm_kernel<<<grid, 128, 0, stream>>>(
                 X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
         } else {
+            dim3 grid((W.N + 63) / 64, (M + 63) / 64);
             detail::fp8_b128_mma_gemm_kernel<<<grid, 128, 0, stream>>>(
                 X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
         }

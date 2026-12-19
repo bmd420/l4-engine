@@ -114,9 +114,10 @@ void load_dflash2_safetensors_http(
     };
     auto add_lin = [&](const SafetensorEntry& e, const FP8Block128Weight& wf, __nv_bfloat16* wb, int N, int K) {
         if (e.nbytes() != (size_t)N * K * 2) {
-            std::fprintf(stderr, "[dflash2-stream] Linear size mismatch: got %zu expected %zu (%dx%d)\n",
-                         e.nbytes(), (size_t)N * K * 2, N, K);
-            std::exit(1);
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "[dflash2-stream] Linear size mismatch: got %zu expected %zu (%dx%d)",
+                          e.nbytes(), (size_t)N * K * 2, N, K);
+            throw std::runtime_error(msg);
         }
         if (D.is_fp8) {
             planned.push_back({shard.data_base_offset + e.offset_start,
@@ -168,8 +169,7 @@ void load_dflash2_safetensors_http(
 
     size_t loaded = st.gpu_tensors + st.host_tensors;
     if (loaded < 81) {
-        std::fprintf(stderr, "[dflash2-stream] ERROR: Streamed only %zu / 81 expected tensors!\n", loaded);
-        std::exit(1);
+        throw std::runtime_error("[dflash2-stream] ERROR: Streamed only " + std::to_string(loaded) + " / 81 expected tensors!");
     }
     if (verbose) {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -197,8 +197,7 @@ void load_dflash2_safetensors(
 
     DFMappedFile mf;
     if (!mf.open(filepath)) {
-        std::fprintf(stderr, "[dflash2] Failed to open %s\n", filepath.c_str());
-        std::exit(1);
+        throw std::runtime_error("[dflash2] Failed to open " + filepath);
     }
 
     constexpr size_t STAGE = 16ULL * 1024 * 1024;
@@ -220,9 +219,10 @@ void load_dflash2_safetensors(
     size_t uploaded_vram = 0;
     auto upload_lin = [&](FP8Block128Weight& wf, __nv_bfloat16* wb, const uint8_t* raw, size_t nb, int N, int K) {
         if (nb != (size_t)N * K * 2) {
-            std::fprintf(stderr, "[dflash2] Linear size mismatch: got %zu expected %zu (%dx%d)\n",
-                         nb, (size_t)N * K * 2, N, K);
-            std::exit(1);
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "[dflash2] Linear size mismatch: got %zu expected %zu (%dx%d)",
+                          nb, (size_t)N * K * 2, N, K);
+            throw std::runtime_error(msg);
         }
         if (!D.is_fp8) {
             upload_bytes(wb, raw, nb);
@@ -307,8 +307,7 @@ void load_dflash2_safetensors(
     mf.close();
 
     if (loaded < 81) {
-        std::fprintf(stderr, "[dflash2] ERROR: Loaded only %d / 81 expected tensors!\n", loaded);
-        std::exit(1);
+        throw std::runtime_error("[dflash2] ERROR: Loaded only " + std::to_string(loaded) + " / 81 expected tensors!");
     }
     if (verbose) {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

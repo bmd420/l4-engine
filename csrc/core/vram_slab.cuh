@@ -42,11 +42,12 @@ public:
         size_t free_b = 0, total_b = 0;
         CHECK_CU(cuMemGetInfo(&free_b, &total_b));
         if (padded_bytes > free_b) {
-            std::fprintf(stderr,
-                         "[l4-engine] StaticVramSlab OOM: requested %.2f MiB (gran=%.2f MiB) > free %.2f MiB (total %.2f MiB)\n",
-                         padded_bytes / 1048576.0, granularity_ / 1048576.0,
-                         free_b / 1048576.0, total_b / 1048576.0);
-            std::exit(1);
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "[l4-engine] StaticVramSlab OOM: requested %.2f MiB (gran=%.2f MiB) > free %.2f MiB (total %.2f MiB)",
+                          padded_bytes / 1048576.0, granularity_ / 1048576.0,
+                          free_b / 1048576.0, total_b / 1048576.0);
+            throw std::runtime_error(msg);
         }
 
         CHECK_CU(cuMemAddressReserve(&base_va_, padded_bytes, granularity_, 0, 0));
@@ -81,10 +82,11 @@ public:
         size_t bytes = count * sizeof(T);
         size_t aligned_off = align_up(offset_, alignment);
         if (aligned_off + bytes > capacity_) {
-            std::fprintf(stderr,
-                         "[l4-engine] StaticVramSlab overflow: need %.2f MiB at offset %.2f MiB / %.2f MiB cap\n",
-                         bytes / 1048576.0, aligned_off / 1048576.0, capacity_ / 1048576.0);
-            std::exit(1);
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "[l4-engine] StaticVramSlab overflow: need %.2f MiB at offset %.2f MiB / %.2f MiB cap",
+                          bytes / 1048576.0, aligned_off / 1048576.0, capacity_ / 1048576.0);
+            throw std::runtime_error(msg);
         }
         offset_ = aligned_off + bytes;
         return reinterpret_cast<T*>(base_va_ + aligned_off);
@@ -103,11 +105,11 @@ public:
 
     void release() {
         if (base_va_ != 0) {
-            CHECK_CU(cuMemUnmap(base_va_, capacity_));
+            CHECK_CU_WARN(cuMemUnmap(base_va_, capacity_));
             for (const auto& h : handles_) {
-                CHECK_CU(cuMemRelease(h.handle));
+                CHECK_CU_WARN(cuMemRelease(h.handle));
             }
-            CHECK_CU(cuMemAddressFree(base_va_, capacity_));
+            CHECK_CU_WARN(cuMemAddressFree(base_va_, capacity_));
             handles_.clear();
             base_va_ = 0;
             capacity_ = 0;

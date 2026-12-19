@@ -479,4 +479,112 @@ inline void dflash2_selector_greedy_walk_cpu(
     }
 }
 
+// Host-side exact CandidateSelector stochastic proposal walk (temperature + top_k + top_p).
+// Outputs sampled `out_draft_7[0..6]` and exact normalized proposal weights `out_q_probs[7][16]`
+// aligned with `cand_ids[7][16]` for exact Leviathan/Chen rejection sampling.
+inline void dflash2_selector_sample_walk_cpu(
+    const DFlash2Weights& D,
+    int64_t anchor_id,
+    const int32_t* cand_ids,   // [7, 16]
+    const float* unary_logits, // [7, 16]
+    const float* h_sel_f32,    // [7, 256]
+    float temperature,
+    float top_p,
+    int top_k,
+    uint64_t& rng_state,
+    int64_t* out_draft_7,      // [7]
+    float* out_q_probs)        // [7, 16]
+{
+    constexpr int SLOTS = 7;
+    constexpr int K = 16;
+    constexpr int R = 256;
+    const uint16_t* A = D.pred_codebook_bf16.data();
+    const uint16_t* B = D.succ_codebook_bf16.data();
+    const float inv_t = 1.0f / ((temperature > 1e-5f) ? temperature : 1e-5f);
+    const int k_keep = (top_k > 0 && top_k < K) ? top_k : K;
+    const double p_cut = (top_p > 1e-6f) ? ((top_p < 1.0f) ? (double)top_p : 1.0) : 1e-6;
+
+    auto next_u01 = [&]() -> double {
+        if (rng_state == 0) rng_state = 0x9E3779B97F4A7C15ULL;
+        rng_state ^= rng_state >> 12;
+        rng_state ^= rng_state << 25;
+        rng_state ^= rng_state >> 27;
+        uint64_t r = rng_state * 2685821657736338717ULL;
+        return (double)(r >> 11) * (1.0 / 9007199254740992.0);
+    };
+
+    int prev_idx = 0;
+    for (int e = 0; e < SLOTS; ++e) {
+        int64_t pred_tok = (e == 0) ? anchor_id : (int64_t)cand_ids[(e - 1) * K + prev_idx];
+        const uint16_t* a_row = A + (size_t)pred_tok * R;
+        const float* h_row = h_sel_f32 + (size_t)e * R;
+
+        float q_vec[R];
+        for (int r = 0; r < R; ++r) q_vec[r] = bf16_bits_to_f32(a_row[r]) * h_row[r];
+
+        float scores[K];
+        int order[K];
+        int n_valid = 0;
+        for (int c = 0; c < K; ++c) {
+            int64_t cid = cand_ids[e * K + c];
+            if (cid < 0) {
+                scores[c] = -1e38f;
+                out_q_probs[e * K + c] = 0.0f;
+                continue;
+            }
+            const uint16_t* b_row = B + (size_t)cid * R;
+            float dot = 0.0f;
+            for (int r = 0; r < R; ++r) dot += q_vec[r] * bf16_bits_to_f32(b_row[r]);
+            scores[c] = unary_logits[e * K + c] + dot;
+            out_q_probs[e * K + c] = 0.0f;
+            order[n_valid++] = c;
+        }
+        if (n_valid == 0) {
+            prev_idx = 0;
+            out_draft_7[e] = 0;
+            continue;
+        }
+        for (int i = 0; i < n_valid; ++i) {
+            for (int j = i + 1; j < n_valid; ++j) {
+                if (scores[order[j]] > scores[order[i]]) {
+                    int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+                }
+            }
+        }
+        const int lim = (k_keep < n_valid) ? k_keep : n_valid;
+        const float max_sc = scores[order[0]];
+        double p_tmp[K];
+        double sum_p = 0.0;
+        for (int i = 0; i < lim; ++i) {
+            double v = exp((double)((scores[order[i]] - max_sc) * inv_t));
+            p_tmp[i] = v;
+            sum_p += v;
+        }
+        double cum = 0.0;
+        int keep = 0;
+        for (int i = 0; i < lim; ++i) {
+            p_tmp[i] /= (sum_p > 0.0 ? sum_p : 1.0);
+            cum += p_tmp[i];
+            keep = i + 1;
+            if (cum >= p_cut) break;
+        }
+        double norm = 0.0;
+        for (int i = 0; i < keep; ++i) norm += p_tmp[i];
+        if (norm <= 0.0) norm = 1.0;
+        for (int i = 0; i < keep; ++i) {
+            out_q_probs[e * K + order[i]] = (float)(p_tmp[i] / norm);
+        }
+
+        double u = next_u01();
+        double acc = 0.0;
+        int chosen = order[keep - 1];
+        for (int i = 0; i < keep; ++i) {
+            acc += out_q_probs[e * K + order[i]];
+            if (u <= acc) { chosen = order[i]; break; }
+        }
+        prev_idx = chosen;
+        out_draft_7[e] = (int64_t)cand_ids[e * K + chosen];
+    }
+}
+
 } // namespace l4

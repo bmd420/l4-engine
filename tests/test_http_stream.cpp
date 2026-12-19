@@ -160,9 +160,10 @@ int main(int argc, char** argv) {
         float amax = 0.0f;
         for (int c = 0; c < R_K; ++c) amax = std::max(amax, std::fabs(bf16_bits_to_f32(src_r[(size_t)r * R_K + c])));
         float sc = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+        float inv_sc = 1.0f / sc;
         ref_rs[r] = sc;
         for (int c = 0; c < R_K; ++c) {
-            ref_rw[(size_t)r * R_K + c] = f32_to_fp8_e4m3_host(bf16_bits_to_f32(src_r[(size_t)r * R_K + c]) / sc);
+            ref_rw[(size_t)r * R_K + c] = f32_to_fp8_e4m3_host(bf16_bits_to_f32(src_r[(size_t)r * R_K + c]) * inv_sc);
         }
     }
     if (got_rw != ref_rw || std::memcmp(got_rs.data(), ref_rs.data(), ref_rs.size() * 4) != 0) {
@@ -173,6 +174,27 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaFree(d_gpu_raw)); CHECK_CUDA(cudaFree(d_f32));
     CHECK_CUDA(cudaFree(d_b128_w));  CHECK_CUDA(cudaFree(d_b128_s));
     CHECK_CUDA(cudaFree(d_row_w));   CHECK_CUDA(cudaFree(d_row_s));
+
+    if (argc >= 4) {
+        bool rejected = false;
+        try {
+            std::vector<uint8_t> bad;
+            http_fetch_bytes(argv[3], "dummy-test-token", 16, 127, bad, false);
+        } catch (const std::exception& exc) {
+            std::string msg = exc.what();
+            if (msg.find("Content-Range") != std::string::npos) {
+                rejected = true;
+            } else {
+                std::fprintf(stderr, "[test_http_stream] FAIL: unexpected error for bad Content-Range: %s\n", msg.c_str());
+                return 1;
+            }
+        }
+        if (!rejected) {
+            std::fprintf(stderr, "[test_http_stream] FAIL: spoofed Content-Range was accepted!\n");
+            return 1;
+        }
+        std::printf("[test_http_stream] Spoofed Content-Range rejection PASS!\n");
+    }
 
     std::printf("[test_http_stream] ALL 5 STREAM TARGETS + GAP SKIP + REDIRECT + RESUME BIT-EXACT PASS!\n");
     return 0;

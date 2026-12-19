@@ -97,37 +97,59 @@ def _fetch_text_asset(source: str, rel_paths: Sequence[str], hf_token: str = "")
 
 
 class StreamingDetokenizer:
-    """UTF-8 and BPE-space safe incremental streaming detokenizer."""
+    """O(n) sliding-window UTF-8 and BPE-space safe incremental streaming detokenizer."""
+
+    _COMPACT_TRIGGER = 24
+    _ANCHOR_TOKENS = 4
 
     def __init__(self, tokenizer: Tokenizer, skip_special_tokens: bool = True) -> None:
         self._tok = tokenizer
         self._skip_special = skip_special_tokens
-        self._ids: list[int] = []
-        self._emitted_len: int = 0
+        self._win_ids: list[int] = []
+        self._win_emitted: int = 0
+        self._committed_chunks: list[str] = []
+
+    def _maybe_compact(self, decoded: str) -> None:
+        if len(self._win_ids) < self._COMPACT_TRIGGER or self._win_emitted < len(decoded):
+            return
+        keep = self._ANCHOR_TOKENS
+        head = self._win_ids[:-keep]
+        tail = self._win_ids[-keep:]
+        head_txt = self._tok.decode(head, skip_special_tokens=self._skip_special)
+        tail_txt = self._tok.decode(tail, skip_special_tokens=self._skip_special)
+        if head_txt + tail_txt == decoded:
+            if head_txt:
+                self._committed_chunks.append(head_txt)
+            self._win_ids = tail
+            self._win_emitted = len(tail_txt)
 
     def push(self, token_id: int) -> str:
-        self._ids.append(int(token_id))
-        decoded = self._tok.decode(self._ids, skip_special_tokens=self._skip_special)
+        self._win_ids.append(int(token_id))
+        decoded = self._tok.decode(self._win_ids, skip_special_tokens=self._skip_special)
         # Hold back incomplete multi-byte UTF-8 trailing replacement chars until completed
         if decoded.endswith("\ufffd"):
             return ""
-        if len(decoded) <= self._emitted_len:
+        if len(decoded) <= self._win_emitted:
             return ""
-        delta = decoded[self._emitted_len :]
-        self._emitted_len = len(decoded)
+        delta = decoded[self._win_emitted :]
+        self._win_emitted = len(decoded)
+        self._maybe_compact(decoded)
         return delta
 
     def flush(self) -> str:
-        decoded = self._tok.decode(self._ids, skip_special_tokens=self._skip_special)
-        if len(decoded) <= self._emitted_len:
+        if not self._win_ids:
             return ""
-        delta = decoded[self._emitted_len :]
-        self._emitted_len = len(decoded)
+        decoded = self._tok.decode(self._win_ids, skip_special_tokens=self._skip_special)
+        if len(decoded) <= self._win_emitted:
+            return ""
+        delta = decoded[self._win_emitted :]
+        self._win_emitted = len(decoded)
         return delta
 
     @property
     def text(self) -> str:
-        return self._tok.decode(self._ids, skip_special_tokens=self._skip_special)
+        tail = self._tok.decode(self._win_ids, skip_special_tokens=self._skip_special) if self._win_ids else ""
+        return "".join(self._committed_chunks) + tail
 
 
 def split_thinking(text: str, started_in_thinking: bool = False) -> tuple[str | None, str]:
