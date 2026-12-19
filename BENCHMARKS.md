@@ -265,3 +265,36 @@ Skips `31,084` unused tensors (`2.43 GiB` `model.visual.*` / `mtp.*` / `input_sc
 | `Qwen4Engine.generate` (stochastic sampling) | `M=1` CUDA Graph, `T=0.7, K=20, P=0.95` | **`63.16 tok/s`** | — | `1.00` (exact seed) | `20,342 / 2,221 MiB` |
 | `POST /v1/chat/completions` (`stream=false`) | DFlash2 FP8, `reasoning_effort="off"` | **`207.96 tok/s`** | `109.45 ms` (`328.9 tok/s`) | `8.000` | `20,352 / 2,211 MiB` |
 | `POST /v1/chat/completions` (`stream=true` SSE) | DFlash2 FP8, `128` chunks, Fibonacci | **`138.35 tok/s`** | **`TTFT 117.0 ms`** (`114.4 ms pp`) | `5.458` | `20,352 / 2,211 MiB` |
+
+---
+
+## Milestone 3B (In Progress): Baseline & Cold-L2 `M=8` Kernel Shootout (`2026-12-19`, Live Colab L4 `sm_89`)
+
+> **Status:** Measurements below (`M3B-A` baseline at commit `5f8890a` and `M3B-B` standalone kernel shootout) were recorded live on Colab L4. Implementation of the winning kernels, `M=8` draft/verify CUDA graphs, FP8 indexer keys, and two-tier `NVFP4KVGroup` paging is saved **uncompiled/unverified** on branch `wip/m3b-graphs-paging` (`5f0937d`) due to quota exhaustion; `DESIGN.md` remains synced to verified `master` until parity and live benchmarks pass.
+
+### M3B-A: Zero-Disk Live Baseline (`5f8890a`, DFlash2 FP8, `--nvfp4-kv`, `max_seq=8192`)
+
+`task-1178` used fixed token-ID prompts (`/tmp/m3b_suite.txt`, with `pp512_tg128` = `1000 + (i % 5000)` — not directly comparable in `AL`/`tok/s` to M2's real tokenized prompts). Load: `39.90 GiB` Qwen4 in `72.79s` (`561 MB/s`) / `74.03s` (`552 MB/s`) + `0.74 GiB` DFlash2 in `6.22s` / `6.69s` (`0 B` disk).
+
+| Chunk Size | Slab / Scratch (`MiB`) | VRAM (`Used / Free`) | `paris` (5→63, `AL`) | `dijkstra` (26→191, `AL`) | `math` (23→191, `AL`) | `pp512_tg128` (`pp` / `tg`, `AL`) | `dijkstra` Step (`d / v / c ms`) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| `--max-chunk 256` | `20,028.00` / `66.00` | `20,226 / 2,337 MiB` | `149.07 tok/s` (`5.417`) | `209.84 tok/s` (`7.462`) | `208.35 tok/s` (`7.385`) | `1,146.21` / `41.29 tok/s` (`1.537`) | `4.52 / 29.63 / 0.85` |
+| **`--max-chunk 512`** | `20,074.00` / `112.63` | `20,272 / 2,291 MiB` | `148.91 tok/s` (`5.417`) | `208.97 tok/s` (`7.462`) | `207.43 tok/s` (`7.385`) | **`1,418.27`** (`+23.7%`) / `41.01 tok/s` (`1.537`) | `4.55 / 29.76 / 0.85` |
+
+### M3B-B: Clean Read-Only-Flush Cold-L2 Kernel Shootout (`task-1192`, Standalone Probe)
+
+Using a read-only L2 flush (earlier dirty-write flushes in `task-1178` inflated absolute timings):
+
+| Kernel / Shape | Current (`5f8890a`) | Candidates Tested (`ms`, `GB/s`) | Best Candidate |
+| :--- | ---: | :--- | ---: |
+| FP8 b128 `qkv/q_proj` `[8192×2048]` (`M=8`) | `0.0854 ms` (`196 GB/s`) | `coop2=0.0855` (`196`), `coop4=0.0923` (`182`) | **`smem=0.0777 ms` (`216 GB/s`)** |
+| FP8 b128 `in_proj_z` `[4096×2048]` (`M=8`) | `0.0533 ms` (`157 GB/s`) | `coop2=0.0496` (`169`), `coop4=0.0511` (`164`) | **`smem=0.0450 ms` (`186 GB/s`)** |
+| FP8 b128 `out/o_proj` `[2048×4096]` (`M=8`) | `0.0709 ms` (`118 GB/s`) | `coop2=0.0545` (`154`) | **`coop4=0.0496 ms` (`169 GB/s`)** |
+| FP8 b128 `df2 gate/up` `[6144×2048]` (`M=8`) | `0.0694 ms` (`181 GB/s`) | `coop2=0.0681` (`185`), `coop4=0.0722` (`174`) | **`smem=0.0621 ms` (`203 GB/s`)** |
+| FP8 b128 `df2 down` `[2048×6144]` (`M=8`) | `0.1044 ms` (`121 GB/s`) | `coop2=0.0852` (`148`) | **`coop4=0.0750 ms` (`168 GB/s`)** |
+| BF16 `[32 / 256 / 640 × 2048]` (`M=1`) | `0.0057 / 0.0089 / 0.0145 ms` | — | **`coop=0.0046 / 0.0082 / 0.0141 ms`** |
+| BF16 `[32 / 256 / 640 × 2048]` (`M=8`) | `0.0276 / 0.0282 / 0.0348 ms` | — | **`coop=0.0073 / 0.0124 / 0.0194 ms`** |
+| NVFP4 MoE `gate_up` (`M=8`, 56 exp) | `v1=0.2761 ms` (`239.2 GB/s`, `×40=11.05`) | — | **`v2=0.2722 ms` (`242.6 GB/s`, `×40=10.89`)** |
+| NVFP4 MoE `down` (`M=8`, 56 exp) | `mma=0.1551 ms` (`213.0 GB/s`, `×40=6.20`) | `v2_232=0.1515` (`218.0 GB/s`) | **`v2_174=0.1414 ms` (`233.6 GB/s`, `×40=5.66`)** |
+
+**Rejected in `task-1178` (`profile_m3b_ops.cu`, relative dirty-flush comparison only):** `m16_e4m3` lost to `gemv` on all 5 FP8 `M=8` shapes (`0.1330` vs `0.1203`, `0.0813` vs `0.0740`, `0.1089` vs `0.0894`, `0.1039` vs `0.0942`, `0.1800` vs `0.1409 ms`); fused MMA `gate_up` lost to `gu_coal` (`0.4206`/`0.4384` vs `0.3395 ms`); `m16_tc` `lm_head` lost to `cur` (`M=8: 2.3291` vs `2.2634 ms`; `M=7: 2.3205` vs `2.2538 ms`).
