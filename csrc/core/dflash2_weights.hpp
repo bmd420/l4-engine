@@ -55,8 +55,8 @@ struct DFlash2Weights {
     std::vector<DFlash2LayerWeights> layers;
 
     // Host-RAM codebooks (saves 242.5 MiB VRAM; gathers only ~113 KiB/step!)
-    std::vector<uint16_t> pred_codebook_bf16;   // [248320, 256] BF16 (121.25 MiB)
-    std::vector<uint16_t> succ_codebook_bf16;   // [248320, 256] BF16 (121.25 MiB)
+    HostBuffer<uint16_t> pred_codebook_bf16;   // [248320, 256] BF16 (121.25 MiB)
+    HostBuffer<uint16_t> succ_codebook_bf16;   // [248320, 256] BF16 (121.25 MiB)
 
     static size_t estimate_vram_bytes(const DFlash2Config& c, bool fp8) {
         size_t tot = 0;

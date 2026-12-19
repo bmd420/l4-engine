@@ -14,6 +14,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #define CHECK_CUDA(expr)                                                                         \
     do {                                                                                         \
         cudaError_t _err = (expr);                                                               \
@@ -149,31 +153,28 @@ inline float fp8_e4m3_to_f32_host(uint8_t s) {
 }
 
 inline uint8_t f32_to_fp8_e4m3_host(float x) {
-    if (std::isnan(x)) return 0x7Fu;
-    uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
-    float ax = std::fabs(x);
-    if (ax >= 448.0f) return sign | 0x7Eu; // max finite E4M3 = 448.0
-    if (ax < 0.0009765625f) return sign;   // < 2^-10 rounds to 0
-    // Subnormal range: [2^-9, 2^-6) -> mant/8 * 2^-6 = mant * 2^-9
-    if (ax < 0.015625f) {
-        int m = (int)std::nearbyintf(ax * 512.0f);
-        if (m <= 0) return sign;
-        if (m >= 8) return sign | (1u << 3);
-        return sign | (uint8_t)m;
+    uint32_t u;
+    std::memcpy(&u, &x, sizeof(uint32_t));
+    const uint8_t sign = (uint8_t)((u >> 24) & 0x80u);
+    const uint32_t au = u & 0x7FFFFFFFu;
+    if (au > 0x7F800000u) return 0x7Fu;         // NaN
+    if (au >= 0x43E00000u) return sign | 0x7Eu; // >= 448.0 saturates to max finite E4M3
+    if (au < 0x3A800000u) return sign;          // < 2^-10 rounds to signed zero
+    if (au < 0x3C800000u) {
+        // Subnormal range [2^-10, 2^-6): exponent e in [117, 120]
+        const int rshift = 20 + (121 - (int)(au >> 23)); // 21..24
+        const uint32_t sig = (au & 0x7FFFFFu) | 0x800000u;
+        const uint32_t lsb = (sig >> rshift) & 1u;
+        const uint32_t bias = (1u << (rshift - 1)) - 1u + lsb;
+        const uint32_t q = (sig + bias) >> rshift; // 0..8 (8 == 0x08 == smallest normal!)
+        return sign | (uint8_t)q;
     }
-    int e;
-    float frac = std::frexp(ax, &e); // ax = frac * 2^e, frac in [0.5, 1)
-    int exp_unbiased = e - 1;
-    float m_f = (frac * 2.0f - 1.0f) * 8.0f;
-    int m = (int)std::nearbyintf(m_f);
-    if (m == 8) {
-        m = 0;
-        exp_unbiased += 1;
-    }
-    int exp_biased = exp_unbiased + 7;
-    if (exp_biased >= 15 && m >= 7) return sign | 0x7Eu;
-    if (exp_biased > 15) return sign | 0x7Eu;
-    return sign | (uint8_t)((exp_biased << 3) | (m & 7));
+    // Normal range [2^-6, 448.0): exact IEEE-754 RNE bit rounding (zero libm calls!)
+    const uint32_t lsb = (au >> 20) & 1u;
+    const uint32_t rounded = (au - (120u << 23)) + 0x7FFFFu + lsb;
+    uint32_t fp8 = rounded >> 20;
+    if (fp8 >= 0x7Eu) fp8 = 0x7Eu;
+    return sign | (uint8_t)fp8;
 }
 
 inline float fp4_e2m1_to_f32_host(uint8_t nib) {
@@ -243,5 +244,85 @@ inline void quantize_bf16_to_fp8_b128_rows(
         }
     }
 }
+
+// Zero-init-free hugepage-backed host buffer (eliminates ~14.5s single-thread zero-fill page-fault stall
+// on 20 GiB Engram/embed allocations and cuts TLB misses via 2 MiB Transparent Huge Pages on Linux!).
+template <typename T>
+class HostBuffer {
+public:
+    HostBuffer() = default;
+    ~HostBuffer() { clear(); }
+
+    HostBuffer(const HostBuffer&) = delete;
+    HostBuffer& operator=(const HostBuffer&) = delete;
+
+    HostBuffer(HostBuffer&& o) noexcept : ptr_(o.ptr_), count_(o.count_), cap_bytes_(o.cap_bytes_) {
+        o.ptr_ = nullptr; o.count_ = 0; o.cap_bytes_ = 0;
+    }
+    HostBuffer& operator=(HostBuffer&& o) noexcept {
+        if (this != &o) {
+            clear();
+            ptr_ = o.ptr_; count_ = o.count_; cap_bytes_ = o.cap_bytes_;
+            o.ptr_ = nullptr; o.count_ = 0; o.cap_bytes_ = 0;
+        }
+        return *this;
+    }
+
+    void resize(size_t new_count) {
+        size_t need = new_count * sizeof(T);
+        if (need <= cap_bytes_) {
+            count_ = new_count;
+            return;
+        }
+        clear();
+        if (need == 0) return;
+#if defined(__linux__)
+        void* p = ::mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            std::fprintf(stderr, "[l4-engine] HostBuffer mmap failed for %zu bytes\n", need);
+            std::exit(1);
+        }
+        ::madvise(p, need, MADV_HUGEPAGE);
+        ptr_ = static_cast<T*>(p);
+#else
+        ptr_ = static_cast<T*>(std::malloc(need));
+        if (!ptr_) {
+            std::fprintf(stderr, "[l4-engine] HostBuffer malloc failed for %zu bytes\n", need);
+            std::exit(1);
+        }
+#endif
+        count_ = new_count;
+        cap_bytes_ = need;
+    }
+
+    void clear() {
+        if (ptr_) {
+#if defined(__linux__)
+            ::munmap(ptr_, cap_bytes_);
+#else
+            std::free(ptr_);
+#endif
+            ptr_ = nullptr;
+        }
+        count_ = 0;
+        cap_bytes_ = 0;
+    }
+
+    T* data() { return ptr_; }
+    const T* data() const { return ptr_; }
+    size_t size() const { return count_; }
+    bool empty() const { return count_ == 0; }
+    T& operator[](size_t i) { return ptr_[i]; }
+    const T& operator[](size_t i) const { return ptr_[i]; }
+    T* begin() { return ptr_; }
+    T* end() { return ptr_ + count_; }
+    const T* begin() const { return ptr_; }
+    const T* end() const { return ptr_ + count_; }
+
+private:
+    T* ptr_ = nullptr;
+    size_t count_ = 0;
+    size_t cap_bytes_ = 0;
+};
 
 } // namespace l4

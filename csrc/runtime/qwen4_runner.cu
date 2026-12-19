@@ -116,6 +116,7 @@ size_t estimate_runtime_vram_bytes(const Qwen4Config& c, const DFlash2Config& dc
     const size_t lrows = use_df ? 8 : 1;
     add(lrows * c.vocab_size * 4);
     add(lrows * L4_SM_COUNT * 2 * 8 + lrows * 4 + 64);
+    add(64 * 8 + 32 * 64 * 8); // GPU top-K (K<=64) sampling scratch
 
     if (use_df) {
         add(MC * dc.num_target_layers * 2048 * 2); // aux_hidden
@@ -186,6 +187,8 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
 
     logits_rows_ = dflash2_enabled_ ? 8 : 1;
     CHECK_CUDA(cudaHostAlloc(&h_argmax_pinned_, logits_rows_ * sizeof(int32_t), cudaHostAllocDefault));
+    CHECK_CUDA(cudaHostAlloc(&h_samp_ids_,  64 * sizeof(int32_t), cudaHostAllocDefault));
+    CHECK_CUDA(cudaHostAlloc(&h_samp_vals_, 64 * sizeof(float),   cudaHostAllocDefault));
 
     // 1. Weights
     weights_.allocate_from_slab(slab_, alloc_cfg, opts_.fp8_lm_head, opts_.fp8_mhc);
@@ -274,6 +277,10 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
     s_argmax_vals_   = slab_.alloc<float>((size_t)logits_rows_ * L4_SM_COUNT * 2);
     s_argmax_ids_    = slab_.alloc<int32_t>((size_t)logits_rows_ * L4_SM_COUNT * 2);
     s_argmax_out_    = slab_.alloc<int32_t>(logits_rows_);
+    s_samp_ids_      = slab_.alloc<int32_t>(64);
+    s_samp_vals_     = slab_.alloc<float>(64);
+    s_samp_part_ids_ = slab_.alloc<int32_t>(32 * 64);
+    s_samp_part_vals_= slab_.alloc<float>(32 * 64);
 
     if (dflash2_enabled_) {
         s_aux_hidden_    = slab_.alloc<__nv_bfloat16>(MC * df_cfg_.num_target_layers * 2048);
@@ -331,10 +338,12 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
         std::fflush(stdout);
     }
 
-    // 4. Load weights
-    load_qwen4_safetensors(model_dir, weights_, active_layers_, opts_.skip_engram, opts_.verbose);
+    // 4. Load weights (local mmap OR zero-disk HTTP Range streaming!)
+    load_qwen4_safetensors(model_dir, weights_, active_layers_, opts_.skip_engram, opts_.verbose,
+                           opts_.http_streams, opts_.hf_token);
     if (dflash2_enabled_) {
-        load_dflash2_safetensors(opts_.dflash2_dir, dflash2_, opts_.verbose);
+        load_dflash2_safetensors(opts_.dflash2_dir, dflash2_, opts_.verbose,
+                                 opts_.http_streams, opts_.hf_token);
 
         // Populate device pointer tables for single-launch batched speculative commit
         std::vector<const float*> h_A, h_dt;
@@ -397,6 +406,8 @@ void Qwen4Runner::release() {
     }
     host_tables_.release();
     if (h_argmax_pinned_) { CHECK_CUDA(cudaFreeHost(h_argmax_pinned_)); h_argmax_pinned_ = nullptr; }
+    if (h_samp_ids_)      { CHECK_CUDA(cudaFreeHost(h_samp_ids_));      h_samp_ids_ = nullptr; }
+    if (h_samp_vals_)     { CHECK_CUDA(cudaFreeHost(h_samp_vals_));     h_samp_vals_ = nullptr; }
     if (h_df_cand_ids_)   { CHECK_CUDA(cudaFreeHost(h_df_cand_ids_));   h_df_cand_ids_ = nullptr; }
     if (h_df_cand_vals_)  { CHECK_CUDA(cudaFreeHost(h_df_cand_vals_));  h_df_cand_vals_ = nullptr; }
     if (h_df_sel_h_)      { CHECK_CUDA(cudaFreeHost(h_df_sel_h_));      h_df_sel_h_ = nullptr; }
@@ -660,11 +671,76 @@ void Qwen4Runner::copy_logits(std::vector<float>& out_logits) const {
     CHECK_CUDA(cudaMemcpy(out_logits.data(), s_logits_, (size_t)cfg_.vocab_size * sizeof(float), cudaMemcpyDeviceToHost));
 }
 
+namespace {
+
+inline bool is_stop_token(int64_t tok, bool stop_on_eos, int64_t eos_id, const std::vector<int64_t>* extra_stops) {
+    if (stop_on_eos && tok == eos_id) return true;
+    if (extra_stops) {
+        for (int64_t s : *extra_stops) {
+            if (tok == s) return true;
+        }
+    }
+    return false;
+}
+
+inline uint64_t xorshift64star(uint64_t& s) {
+    if (s == 0) s = 0x9E3779B97F4A7C15ULL;
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    return s * 2685821657736338717ULL;
+}
+
+} // namespace
+
+int32_t Qwen4Runner::sample_from_current_logits(const SamplingParams& params, uint64_t& rng_state) {
+    const int K = std::max(1, std::min(64, params.top_k > 0 ? params.top_k : 64));
+    launch_topk_logits_batch(s_logits_, nullptr, s_samp_ids_, s_samp_vals_,
+                             1, cfg_.vocab_size, K, stream_, s_samp_part_ids_, s_samp_part_vals_);
+    CHECK_CUDA(cudaMemcpyAsync(h_samp_ids_,  s_samp_ids_,  (size_t)K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+    CHECK_CUDA(cudaMemcpyAsync(h_samp_vals_, s_samp_vals_, (size_t)K * sizeof(float),   cudaMemcpyDeviceToHost, stream_));
+    CHECK_CUDA(cudaStreamSynchronize(stream_));
+
+    const float inv_t = 1.0f / std::max(params.temperature, 1e-5f);
+    const float max_l = h_samp_vals_[0];
+    float probs[64];
+    double sum_p = 0.0;
+    for (int i = 0; i < K; ++i) {
+        if (h_samp_ids_[i] < 0) { probs[i] = 0.0f; continue; }
+        float p = std::exp((h_samp_vals_[i] - max_l) * inv_t);
+        probs[i] = p;
+        sum_p += p;
+    }
+    if (sum_p <= 0.0) return h_samp_ids_[0];
+
+    // Normalize + apply top_p nucleus cutoff (h_samp_vals_ is already sorted descending!)
+    const double top_p = std::max(1e-6, std::min(1.0, (double)params.top_p));
+    double cum = 0.0;
+    int keep = 0;
+    for (int i = 0; i < K; ++i) {
+        probs[i] = (float)(probs[i] / sum_p);
+        cum += probs[i];
+        keep = i + 1;
+        if (cum >= top_p) break;
+    }
+    double norm = 0.0;
+    for (int i = 0; i < keep; ++i) norm += probs[i];
+    double u = (double)(xorshift64star(rng_state) >> 11) * (1.0 / 9007199254740992.0) * norm;
+    double acc = 0.0;
+    for (int i = 0; i < keep; ++i) {
+        acc += probs[i];
+        if (u <= acc) return h_samp_ids_[i];
+    }
+    return h_samp_ids_[keep - 1];
+}
+
 std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
     const std::vector<int64_t>& prompt_ids,
     int max_new_tokens,
     StepTiming* timing,
-    bool stop_on_eos)
+    bool stop_on_eos,
+    const std::vector<int64_t>* extra_stop_ids,
+    const TokenCallback& on_token)
 {
     reset();
     std::vector<int64_t> generated;
@@ -702,6 +778,7 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
     }
 
     generated.push_back((int64_t)next_tok);
+    bool aborted = (on_token && !on_token((int64_t)next_tok));
 
     int spec_steps = 0, spec_accepted = 0;
     double draft_ms_tot = 0.0, verify_ms_tot = 0.0, commit_ms_tot = 0.0;
@@ -710,8 +787,8 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
     const int sv = opts_.dflash2_shortlist_size;
 
     auto td0 = std::chrono::steady_clock::now();
-    while ((int)generated.size() < max_new_tokens) {
-        if (stop_on_eos && next_tok == cfg_.eos_token_id) break;
+    while (!aborted && (int)generated.size() < max_new_tokens) {
+        if (is_stop_token((int64_t)next_tok, stop_on_eos, cfg_.eos_token_id, extra_stop_ids)) break;
         if (pos_ >= opts_.max_seq_len) break;
         if (pos_ + 8 > opts_.max_seq_len || (max_new_tokens - (int)generated.size()) <= 1) {
             int64_t tid = (int64_t)next_tok;
@@ -719,6 +796,7 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
             CHECK_CUDA(cudaStreamSynchronize(stream_));
             next_tok = *h_argmax_pinned_;
             generated.push_back((int64_t)next_tok);
+            if (on_token && !on_token((int64_t)next_tok)) aborted = true;
             continue;
         }
 
@@ -801,14 +879,22 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
         ++spec_steps;
         spec_accepted += accepted;
 
-        // Append accepted draft tokens + bonus token
+        // Append accepted draft tokens + bonus token (firing streaming callback on each!)
+        bool hit_stop = false;
         for (int i = 1; i < accepted && (int)generated.size() < max_new_tokens; ++i) {
-            generated.push_back(draft_7[i - 1]);
-            if (stop_on_eos && draft_7[i - 1] == cfg_.eos_token_id) { next_tok = (int32_t)draft_7[i - 1]; break; }
+            int64_t tok = draft_7[i - 1];
+            generated.push_back(tok);
+            if (on_token && !on_token(tok)) { aborted = true; break; }
+            if (is_stop_token(tok, stop_on_eos, cfg_.eos_token_id, extra_stop_ids)) {
+                next_tok = (int32_t)tok;
+                hit_stop = true;
+                break;
+            }
         }
-        if ((int)generated.size() < max_new_tokens && !(stop_on_eos && next_tok == cfg_.eos_token_id)) {
+        if (!aborted && !hit_stop && (int)generated.size() < max_new_tokens) {
             generated.push_back((int64_t)bonus_tok);
             next_tok = bonus_tok;
+            if (on_token && !on_token((int64_t)bonus_tok)) aborted = true;
         }
     }
     auto td1 = std::chrono::steady_clock::now();
@@ -829,6 +915,76 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
     return generated;
 }
 
+std::vector<int64_t> Qwen4Runner::generate(
+    const std::vector<int64_t>& prompt_ids,
+    const SamplingParams& params,
+    StepTiming* timing,
+    const TokenCallback& on_token)
+{
+    const bool greedy = (params.temperature <= 0.0f);
+    if (greedy && dflash2_enabled_) {
+        return generate_greedy_dflash2(
+            prompt_ids, params.max_new_tokens, timing, params.stop_on_eos, &params.stop_token_ids, on_token);
+    }
+
+    reset();
+    std::vector<int64_t> generated;
+    if (prompt_ids.empty()) return generated;
+
+    uint64_t rng_state = params.seed;
+    auto tp0 = std::chrono::steady_clock::now();
+    int32_t argmax_tok = forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), true, -1, nullptr);
+    int32_t next_tok = (greedy || argmax_tok < 0) ? argmax_tok : sample_from_current_logits(params, rng_state);
+    auto tp1 = std::chrono::steady_clock::now();
+    double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    if (params.max_new_tokens <= 0 || next_tok < 0) {
+        if (timing) {
+            timing->prefill_ms = prefill_ms;
+            timing->prefill_tokens = (int)prompt_ids.size();
+            size_t fb = 0, tb = 0; CHECK_CU(cuMemGetInfo(&fb, &tb));
+            timing->vram_free_mib = fb / 1048576; timing->vram_used_mib = (tb - fb) / 1048576;
+        }
+        return generated;
+    }
+
+    generated.push_back((int64_t)next_tok);
+    bool aborted = (on_token && !on_token((int64_t)next_tok));
+
+    auto td0 = std::chrono::steady_clock::now();
+    for (int step = 1; !aborted && step < params.max_new_tokens; ++step) {
+        if (is_stop_token((int64_t)next_tok, params.stop_on_eos, cfg_.eos_token_id, &params.stop_token_ids)) break;
+        if (pos_ >= opts_.max_seq_len) break;
+
+        int64_t t_id = (int64_t)next_tok;
+        if (opts_.use_cuda_graph && active_layers_ == cfg_.num_hidden_layers) {
+            build_and_launch_decode_graph(t_id);
+        } else {
+            forward_chunk(&t_id, 1, true, -1, nullptr, nullptr, false, false, false);
+        }
+
+        if (greedy) {
+            CHECK_CUDA(cudaStreamSynchronize(stream_));
+            next_tok = *h_argmax_pinned_;
+        } else {
+            next_tok = sample_from_current_logits(params, rng_state);
+        }
+        generated.push_back((int64_t)next_tok);
+        if (on_token && !on_token((int64_t)next_tok)) aborted = true;
+    }
+    auto td1 = std::chrono::steady_clock::now();
+
+    if (timing) {
+        timing->prefill_ms = prefill_ms;
+        timing->prefill_tokens = (int)prompt_ids.size();
+        timing->decode_ms_total = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        timing->decode_tokens = std::max(0, (int)generated.size() - 1);
+        size_t fb = 0, tb = 0; CHECK_CU(cuMemGetInfo(&fb, &tb));
+        timing->vram_free_mib = fb / 1048576; timing->vram_used_mib = (tb - fb) / 1048576;
+    }
+    return generated;
+}
+
 std::vector<int64_t> Qwen4Runner::generate_greedy(
     const std::vector<int64_t>& prompt_ids,
     int max_new_tokens,
@@ -837,8 +993,12 @@ std::vector<int64_t> Qwen4Runner::generate_greedy(
     int dump_layer,
     std::vector<float>* dump_out)
 {
-    if (dflash2_enabled_ && dump_layer < 0 && dump_out == nullptr) {
-        return generate_greedy_dflash2(prompt_ids, max_new_tokens, timing, stop_on_eos);
+    if (dump_layer < 0 && dump_out == nullptr) {
+        SamplingParams sp;
+        sp.max_new_tokens = max_new_tokens;
+        sp.temperature = 0.0f;
+        sp.stop_on_eos = stop_on_eos;
+        return generate(prompt_ids, sp, timing, nullptr);
     }
 
     reset();

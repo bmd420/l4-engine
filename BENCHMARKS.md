@@ -233,3 +233,35 @@ Applied all 4 code-review fixes (ping-pong event-synchronized `HostTableEngine` 
 - **Parity Suite (`./build/test_kernels`):** **35/35 PASS** (all 33 M2 checks + 2 new regression tests):
   - `qsa_verify_readonly (slot3>budget)`: `max_abs=3.0518e-05`, `cos=1.00000000`, bit-exact `idx_k_tail` invariance during verify + exact `commit(n=5)`.
   - `host_tables_async_pingpong`: `async_6chunk_exact=1 (emb=1 ple=1 eo=1)` (6 back-to-back async `gather_and_upload` chunks + 4 `gather_embed_only` calls behind busy GPU delay kernels, zero inter-chunk host sync).
+
+---
+
+## Milestone 3A: Zero-Disk HTTP Streaming Loader, Zero-PyTorch `nanobind` Wheel & OpenAI SSE Server (`2026-12-19`, Live Colab L4 `sm_89`)
+
+### M3A-A: Parity, Wheel Size & Zero-PyTorch Contract Verification
+
+- **Build:** `nvcc 13.0.88` / `g++ 13.3.0`, `-arch=sm_89`, `0` warnings (`l4_core`, `test_kernels`, `test_http_stream`, `l4_qwen4_cli`, `_l4_engine`).
+- **Kernel Parity Suite (`./build/test_kernels`):** **36/36 PASS** (added exhaustive `65,536`-value BF16 bit-exact check for branchless IEEE-754 integer `f32_to_fp8_e4m3_host`: `0` mismatches).
+- **Local HTTP Range Fault-Injection Parity (`./build/test_http_stream`):** **PASS** — 100% bit-exact across all 5 `StreamTargetKind`s (`HOST_RAW`, `GPU_RAW`, `GPU_BF16_TO_F32`, `GPU_FP8_B128`, `GPU_FP8_PER_ROW`), `4 MiB` gap skipping over the wire, HTTP 302 cross-origin `Authorization` header stripping, and mid-stream TCP disconnect Range resume (`CURLE_PARTIAL_FILE`).
+- **Precompiled `sm_89` Stable-ABI Wheel (`l4_engine-0.3.0-cp312-abi3-linux_x86_64.whl`):** **`0.90 MiB`** (`945,030 B`), installs in **`0.61s`**, zero JIT, verified `assert "torch" not in sys.modules` and `assert "transformers" not in sys.modules`, `22,369.125 MiB` clean free VRAM inside Python (`cuMemGetInfo`).
+- **Zero-Disk Tokenizer & ChatML Parity:** `Qwen4Tokenizer.from_pretrained` fetched `tokenizer-compat/tokenizer.json`, `chat_template.jinja`, and `generation_config.json` directly over HTTPS (`0 B` disk); verified exact Qwen4 `README-tokenizer.md` prefix IDs and UTF-8 / emoji / CJK `StreamingDetokenizer` parity.
+
+### M3A-B: Live Zero-Disk Cold Boot A/B (`willyb23/Qwen4-35B-A3B-NVFP4-FP8-Dense` + `RadixArk/Qwen4-35B-A3B-Dflash2`)
+
+Skips `31,084` unused tensors (`2.43 GiB` `model.visual.*` / `mtp.*` / `input_scale`) over the wire; streams `39.90 GiB` Qwen4 (`77` coalesced Range segments) + `0.74 GiB` DFlash2 (`5` segments) straight into `MADV_HUGEPAGE` Host RAM + L4 `StaticVramSlab` with on-the-fly streaming FP8 strip quantization.
+
+| Cold Boot Pipeline | Qwen4 Load | DFlash2 Load | Total Cold Boot | Sustained Throughput | Ephemeral Disk Used |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| M2 Baseline (HF Disk Download + Local `mmap`) | `~110s dl + ~138s load` | `~3s` | `~250s` | `~160 MB/s` eff. | `~43.5 GiB` |
+| M3A-v1 (`8` streams, `std::vector` zero-fill, libm FP8) | `61.61s` | `2.97s` | `67.06s` | `663 MB/s` (`886` peak) | **`+0.0 MiB`** |
+| **M3A-v2 (`12` streams, `HostBuffer` HugePage + bit-FP8)** | **`34.94s`** | **`3.38s`** | **`40.79s` (`6.1×`)** | **`1,169 MB/s` (`1,313` peak)** | **`+0.0 MiB`** |
+
+### M3A-C: Live Python Engine & OpenAI-Compatible HTTP/SSE Server Throughput (Same Live L4 Run)
+
+| Endpoint / Mode | Config | Decode Throughput | Prefill / TTFT | Avg Accept Len | Peak VRAM (`Used / Free`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `Qwen4Engine.generate` (`paris`, greedy) | DFlash2 FP8, `T=0.0` | `85.55 tok/s` | — | `3.14` | `20,342 / 2,221 MiB` |
+| `Qwen4Engine.generate` (`dijkstra`, 192 tok) | DFlash2 FP8, `T=0.0` | **`155.69 tok/s`** | — | `6.16` | `20,342 / 2,221 MiB` |
+| `Qwen4Engine.generate` (stochastic sampling) | `M=1` CUDA Graph, `T=0.7, K=20, P=0.95` | **`63.16 tok/s`** | — | `1.00` (exact seed) | `20,342 / 2,221 MiB` |
+| `POST /v1/chat/completions` (`stream=false`) | DFlash2 FP8, `reasoning_effort="off"` | **`207.96 tok/s`** | `109.45 ms` (`328.9 tok/s`) | `8.000` | `20,352 / 2,211 MiB` |
+| `POST /v1/chat/completions` (`stream=true` SSE) | DFlash2 FP8, `128` chunks, Fibonacci | **`138.35 tok/s`** | **`TTFT 117.0 ms`** (`114.4 ms pp`) | `5.458` | `20,352 / 2,211 MiB` |

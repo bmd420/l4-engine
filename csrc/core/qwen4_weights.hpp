@@ -106,11 +106,11 @@ struct DecoderLayerWeights {
 
 // Host-resident lookup tables (eliminates 20.08 GiB from L4 VRAM!)
 struct HostLookupTables {
-    // Untied embed_tokens [248320, 2048] BF16 (970.0 MiB in host RAM)
-    std::vector<uint16_t> embed_tokens;
+    // Untied embed_tokens [248320, 2048] BF16 (970.0 MiB in host RAM, hugepage-backed)
+    HostBuffer<uint16_t> embed_tokens;
 
-    // PLE / Engram 128 F8_E4M3 shards, each [1250028, 128] (19.11 GiB in host RAM)
-    std::vector<std::vector<uint8_t>> ngram_shards;
+    // PLE / Engram 128 F8_E4M3 shards, each [1250028, 128] (19.11 GiB in host RAM, hugepage-backed)
+    std::vector<HostBuffer<uint8_t>> ngram_shards;
     float ngram_weight_scale = 1.0f;
     int64_t layer_multipliers[3] = {0, 0, 0};
     int64_t ngram_heads_offsets[16] = {};

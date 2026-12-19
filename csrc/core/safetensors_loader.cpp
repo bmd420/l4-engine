@@ -1,8 +1,11 @@
 // csrc/core/safetensors_loader.cpp
-// Bare-metal C++20 multi-threaded safetensors loader for Qwen4-35B-A3B (willyb23 NVFP4 + FP8-Dense).
+// Bare-metal C++20 dual-mode safetensors loader (local mmap + zero-disk HTTP Range streaming)
+// for Qwen4-35B-A3B (willyb23 NVFP4 + FP8-Dense).
+#include "http_stream_loader.hpp"
 #include "safetensors_loader.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -186,27 +189,17 @@ bool parse_indexed(const std::string& s, const char* pref, int& idx, std::string
 
 } // namespace
 
-SafetensorsShard parse_safetensors_header(const std::string& filepath) {
-    std::ifstream f(filepath, std::ios::binary);
-    if (!f) {
-        std::fprintf(stderr, "[l4-engine] Failed to open safetensors shard: %s\n", filepath.c_str());
-        std::exit(1);
-    }
-    uint64_t header_len = 0;
-    f.read(reinterpret_cast<char*>(&header_len), 8);
-    if (!f || header_len == 0 || header_len > 256ULL * 1024 * 1024) {
-        std::fprintf(stderr, "[l4-engine] Invalid safetensors header length (%llu) in %s\n",
-                     (unsigned long long)header_len, filepath.c_str());
-        std::exit(1);
-    }
-    std::string hdr(header_len, '\0');
-    f.read(hdr.data(), (std::streamsize)header_len);
-
+SafetensorsShard parse_safetensors_header_bytes(
+    const char* json_data,
+    size_t json_len,
+    size_t data_base_offset,
+    const std::string& label)
+{
     SafetensorsShard shard;
-    shard.filepath = filepath;
-    shard.data_base_offset = 8 + (size_t)header_len;
+    shard.filepath = label;
+    shard.data_base_offset = data_base_offset;
 
-    JsonCursor cur{hdr.data(), hdr.data() + hdr.size()};
+    JsonCursor cur{json_data, json_data + json_len};
     cur.expect('{');
     cur.skip_ws();
     if (cur.p < cur.end && *cur.p == '}') return shard;
@@ -261,18 +254,378 @@ SafetensorsShard parse_safetensors_header(const std::string& filepath) {
     return shard;
 }
 
+SafetensorsShard parse_safetensors_header(const std::string& filepath) {
+    std::ifstream f(filepath, std::ios::binary);
+    if (!f) {
+        std::fprintf(stderr, "[l4-engine] Failed to open safetensors shard: %s\n", filepath.c_str());
+        std::exit(1);
+    }
+    uint64_t header_len = 0;
+    f.read(reinterpret_cast<char*>(&header_len), 8);
+    if (!f || header_len == 0 || header_len > 256ULL * 1024 * 1024) {
+        std::fprintf(stderr, "[l4-engine] Invalid safetensors header length (%llu) in %s\n",
+                     (unsigned long long)header_len, filepath.c_str());
+        std::exit(1);
+    }
+    std::string hdr(header_len, '\0');
+    f.read(hdr.data(), (std::streamsize)header_len);
+    return parse_safetensors_header_bytes(hdr.data(), hdr.size(), 8 + (size_t)header_len, filepath);
+}
+
+bool is_remote_model_source(const std::string& source) {
+    if (starts_with(source, "http://") || starts_with(source, "https://") || starts_with(source, "hf://")) {
+        return true;
+    }
+    std::error_code ec;
+    if (fs::exists(source, ec) && fs::is_directory(source, ec)) {
+        return false;
+    }
+    // Treat "owner/repo" or "owner/repo@rev" as Hugging Face repo ID when not a local directory
+    return source.find('/') != std::string::npos;
+}
+
+std::string resolve_remote_base_url(const std::string& source) {
+    if (starts_with(source, "http://") || starts_with(source, "https://")) {
+        std::string u = source;
+        while (!u.empty() && u.back() == '/') u.pop_back();
+        return u;
+    }
+    std::string repo = starts_with(source, "hf://") ? source.substr(5) : source;
+    std::string rev = "main";
+    auto at = repo.find('@');
+    if (at != std::string::npos) {
+        rev = repo.substr(at + 1);
+        repo = repo.substr(0, at);
+    }
+    while (!repo.empty() && repo.back() == '/') repo.pop_back();
+    const char* ep_env = std::getenv("HF_ENDPOINT");
+    std::string ep = (ep_env && ep_env[0] != '\0') ? std::string(ep_env) : "https://huggingface.co";
+    while (!ep.empty() && ep.back() == '/') ep.pop_back();
+    return ep + "/" + repo + "/resolve/" + rev;
+}
+
+namespace {
+
+bool resolve_qwen4_stream_target(
+    const std::string& name,
+    const SafetensorEntry& e,
+    Qwen4Weights& W,
+    int num_layers,
+    bool skip_engram,
+    std::vector<std::vector<float>>& h_gu_s2,
+    std::vector<std::vector<float>>& h_dn_s2,
+    StreamTensorTarget& out)
+{
+    const auto& cfg = W.cfg;
+    const size_t nbytes = e.nbytes();
+    if (starts_with(name, "model.visual.") || starts_with(name, "mtp.")) return false;
+
+    auto set_gpu_raw = [&](void* dst) {
+        out = {StreamTargetKind::GPU_RAW, dst, nullptr, 0, 0, nbytes, true};
+        return true;
+    };
+    auto set_fp8_b128 = [&](const FP8Block128Weight& w) {
+        out = {StreamTargetKind::GPU_FP8_B128, w.w, w.scale_inv, w.N, w.K, nbytes, true};
+        return true;
+    };
+    auto match_hc = [&](const std::string& rem, HyperConnWeights& hc) -> bool {
+        if (rem == "hc_norm.weight") return set_gpu_raw(hc.hc_norm);
+        if (rem == "input_mix_weight_down.weight") {
+            return hc.is_fp8 ? set_fp8_b128(hc.mix_down_fp8) : set_gpu_raw(hc.mix_down);
+        }
+        if (rem == "input_mix_weight_up.weight") {
+            return hc.is_fp8 ? set_fp8_b128(hc.mix_up_fp8) : set_gpu_raw(hc.mix_up);
+        }
+        if (rem == "block_inject_weight.weight" && hc.block_inject) return set_gpu_raw(hc.block_inject);
+        return false;
+    };
+    auto match_fp8 = [&](const std::string& rem, const char* base, const FP8Block128Weight& w) -> bool {
+        if (rem == std::string(base) + ".weight") return set_gpu_raw(w.w);
+        if (rem == std::string(base) + ".weight_scale_inv") return set_gpu_raw(w.scale_inv);
+        return false;
+    };
+
+    if (name == "model.language_model.embed_tokens.weight") {
+        out = {StreamTargetKind::HOST_RAW, W.host.embed_tokens.data(), nullptr, 0, 0, nbytes, false};
+        return true;
+    }
+    if (name == "lm_head.weight") {
+        if (W.lm_head_is_fp8) {
+            out = {StreamTargetKind::GPU_FP8_PER_ROW, W.lm_head_fp8_w, W.lm_head_fp8_scale,
+                   cfg.vocab_size, cfg.hidden_size, nbytes, true};
+        } else {
+            out = {StreamTargetKind::GPU_RAW, W.lm_head_bf16_w, nullptr, 0, 0, nbytes, true};
+        }
+        return true;
+    }
+    if (starts_with(name, "model.language_model.hyper_connection_mixer.")) {
+        return match_hc(name.substr(std::strlen("model.language_model.hyper_connection_mixer.")), W.final_hc_mixer);
+    }
+
+    int layer_idx = -1;
+    std::string lrem;
+    if (!parse_indexed(name, "model.language_model.layers.", layer_idx, lrem)) return false;
+    if (layer_idx < 0 || layer_idx >= num_layers) return false;
+
+    auto& lw = W.layers[layer_idx];
+    if (starts_with(lrem, "attn_hyper_connection.")) return match_hc(lrem.substr(22), lw.attn_hc);
+    if (starts_with(lrem, "mlp_hyper_connection."))  return match_hc(lrem.substr(21), lw.mlp_hc);
+
+    if (starts_with(lrem, "linear_attn.")) {
+        std::string r = lrem.substr(12);
+        if (match_fp8(r, "in_proj_qkv", lw.gdn.in_proj_qkv) ||
+            match_fp8(r, "in_proj_z",   lw.gdn.in_proj_z) ||
+            match_fp8(r, "out_proj",    lw.gdn.out_proj)) return true;
+        if (r == "in_proj_a.weight") return set_gpu_raw(lw.gdn.in_proj_a);
+        if (r == "in_proj_b.weight") return set_gpu_raw(lw.gdn.in_proj_b);
+        if (r == "conv1d.weight")    return set_gpu_raw(lw.gdn.conv1d_w);
+        if (r == "norm.weight")      return set_gpu_raw(lw.gdn.norm_w);
+        if (r == "A_log") {
+            out = {e.dtype == "BF16" ? StreamTargetKind::GPU_BF16_TO_F32 : StreamTargetKind::GPU_RAW,
+                   lw.gdn.A_log, nullptr, 0, 0, nbytes, true};
+            return true;
+        }
+        if (r == "dt_bias") {
+            out = {e.dtype == "BF16" ? StreamTargetKind::GPU_BF16_TO_F32 : StreamTargetKind::GPU_RAW,
+                   lw.gdn.dt_bias, nullptr, 0, 0, nbytes, true};
+            return true;
+        }
+        return false;
+    }
+
+    if (starts_with(lrem, "self_attn.")) {
+        std::string r = lrem.substr(10);
+        if (match_fp8(r, "q_proj", lw.qsa.q_proj) ||
+            match_fp8(r, "k_proj", lw.qsa.k_proj) ||
+            match_fp8(r, "v_proj", lw.qsa.v_proj) ||
+            match_fp8(r, "o_proj", lw.qsa.o_proj)) return true;
+        if (r == "q_norm.weight")                return set_gpu_raw(lw.qsa.q_norm);
+        if (r == "k_norm.weight")                return set_gpu_raw(lw.qsa.k_norm);
+        if (r == "indexer.index_qk_proj.weight") return set_gpu_raw(lw.qsa.index_qk_proj);
+        if (r == "indexer.q_layernorm.weight")   return set_gpu_raw(lw.qsa.index_q_norm);
+        if (r == "indexer.k_layernorm.weight")   return set_gpu_raw(lw.qsa.index_k_norm);
+        return false;
+    }
+
+    if (starts_with(lrem, "ple.")) {
+        std::string r = lrem.substr(4);
+        if (r == "key_proj.weight")   return set_gpu_raw(lw.ple.key_proj);
+        if (r == "value_proj.weight") return set_gpu_raw(lw.ple.value_proj);
+        if (r == "norm_key.weight")   return set_gpu_raw(lw.ple.norm_key);
+        if (r == "norm_query.weight") return set_gpu_raw(lw.ple.norm_query);
+        if (r == "norm_conv.weight")  return set_gpu_raw(lw.ple.norm_conv);
+        if (r == "conv1d.weight")     return set_gpu_raw(lw.ple.conv1d_w);
+        if (r == "ple_embedding.layer_multipliers") {
+            out = {StreamTargetKind::HOST_RAW, W.host.layer_multipliers, nullptr, 0, 0, nbytes, false};
+            return true;
+        }
+        if (r == "ple_embedding.ngram_heads_offsets") {
+            out = {StreamTargetKind::HOST_RAW, W.host.ngram_heads_offsets, nullptr, 0, 0, nbytes, false};
+            return true;
+        }
+        if (r == "ple_embedding.ngram_heads_vocab_sizes") {
+            out = {StreamTargetKind::HOST_RAW, W.host.ngram_heads_vocab_sizes, nullptr, 0, 0, nbytes, false};
+            return true;
+        }
+        if (r == "ple_embedding.ngram_embedding.weight_scale") {
+            out = {StreamTargetKind::HOST_RAW, &W.host.ngram_weight_scale, nullptr, 0, 0, nbytes, false};
+            return true;
+        }
+        if (starts_with(r, "ple_embedding.ngram_embedding.shard_")) {
+            if (skip_engram) return false;
+            int sh_idx = -1;
+            std::string sh_rem;
+            if (parse_indexed(r, "ple_embedding.ngram_embedding.shard_", sh_idx, sh_rem) && sh_rem == "weight") {
+                if (!e.shape.empty()) W.host.rows_per_shard = e.shape[0];
+                W.host.ngram_shards[sh_idx].resize(nbytes);
+                out = {StreamTargetKind::HOST_RAW, W.host.ngram_shards[sh_idx].data(), nullptr, 0, 0, nbytes, false};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (starts_with(lrem, "mlp.")) {
+        std::string r = lrem.substr(4);
+        if (r == "gate.weight")              return set_gpu_raw(lw.moe.router_w);
+        if (r == "shared_expert_gate.weight") return set_gpu_raw(lw.moe.shared_gate_w);
+        if (match_fp8(r, "shared_expert.gate_proj", lw.moe.shared_gate) ||
+            match_fp8(r, "shared_expert.up_proj",   lw.moe.shared_up) ||
+            match_fp8(r, "shared_expert.down_proj", lw.moe.shared_down)) return true;
+        if (starts_with(r, "experts.")) {
+            int exp_id = -1;
+            std::string erem;
+            if (parse_indexed(r, "experts.", exp_id, erem)) {
+                const size_t I = (size_t)cfg.moe_intermediate_size;
+                const size_t H = (size_t)cfg.hidden_size;
+                if (erem == "gate_proj.weight")       return set_gpu_raw(lw.moe.experts.gate_up_w + ((size_t)exp_id * (2 * I)) * (H / 2));
+                if (erem == "up_proj.weight")         return set_gpu_raw(lw.moe.experts.gate_up_w + ((size_t)exp_id * (2 * I) + I) * (H / 2));
+                if (erem == "gate_proj.weight_scale") return set_gpu_raw(lw.moe.experts.gate_up_s + ((size_t)exp_id * (2 * I)) * (H / 16));
+                if (erem == "up_proj.weight_scale")   return set_gpu_raw(lw.moe.experts.gate_up_s + ((size_t)exp_id * (2 * I) + I) * (H / 16));
+                if (erem == "gate_proj.weight_scale_2") {
+                    out = {StreamTargetKind::HOST_RAW, &h_gu_s2[layer_idx][exp_id * 2 + 0], nullptr, 0, 0, nbytes, true};
+                    return true;
+                }
+                if (erem == "up_proj.weight_scale_2") {
+                    out = {StreamTargetKind::HOST_RAW, &h_gu_s2[layer_idx][exp_id * 2 + 1], nullptr, 0, 0, nbytes, true};
+                    return true;
+                }
+                if (erem == "down_proj.weight")       return set_gpu_raw(lw.moe.experts.down_w + (size_t)exp_id * H * (I / 2));
+                if (erem == "down_proj.weight_scale") return set_gpu_raw(lw.moe.experts.down_s + (size_t)exp_id * H * (I / 16));
+                if (erem == "down_proj.weight_scale_2") {
+                    out = {StreamTargetKind::HOST_RAW, &h_dn_s2[layer_idx][exp_id], nullptr, 0, 0, nbytes, true};
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void load_qwen4_safetensors_http(
+    const std::string& model_source,
+    Qwen4Weights& W,
+    int num_layers,
+    bool skip_engram,
+    bool verbose,
+    int http_streams,
+    const std::string& hf_token)
+{
+    auto t0 = std::chrono::steady_clock::now();
+    const auto& cfg = W.cfg;
+    const std::string base_url = resolve_remote_base_url(model_source);
+
+    if (verbose) {
+        std::printf("[qwen4-stream] Zero-disk HTTP mode: %s (streams=%d)\n", base_url.c_str(), http_streams);
+        std::fflush(stdout);
+    }
+
+    // 1. Discover shards from model.safetensors.index.json (fallback to single model.safetensors)
+    std::vector<uint8_t> idx_bytes;
+    long idx_code = http_fetch_bytes(base_url + "/model.safetensors.index.json", hf_token, -1, -1, idx_bytes, true);
+    std::vector<std::string> shard_names;
+    if (idx_code == 404) {
+        shard_names.push_back("model.safetensors");
+    } else {
+        shard_names = parse_safetensors_index_shards(idx_bytes);
+    }
+
+    // 2. Fetch all shard headers in parallel (< 1s!)
+    std::vector<SafetensorsShard> shards(shard_names.size());
+    {
+        int nh = std::max(1, std::min(http_streams, (int)shard_names.size()));
+        std::atomic<size_t> next_sh{0};
+        std::vector<std::thread> pool;
+        for (int t = 0; t < nh; ++t) {
+            pool.emplace_back([&]() {
+                while (true) {
+                    size_t i = next_sh.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= shard_names.size()) break;
+                    std::string url = base_url + "/" + shard_names[i];
+                    shards[i] = fetch_remote_safetensors_header(url, shard_names[i], hf_token);
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+    }
+
+    // 3. Allocate Host RAM tables & plan all wanted tensors (skipping visual/mtp/input_scale over the wire!)
+    W.host.embed_tokens.resize((size_t)cfg.vocab_size * cfg.hidden_size);
+    if (!skip_engram) {
+        W.host.ngram_shards.resize(cfg.split_ngram_parts);
+    }
+    std::vector<std::vector<float>> h_gu_s2(num_layers, std::vector<float>(cfg.num_experts * 2, 0.0f));
+    std::vector<std::vector<float>> h_dn_s2(num_layers, std::vector<float>(cfg.num_experts, 0.0f));
+
+    std::vector<HttpStreamSegment> all_segments;
+    size_t skipped_tensors = 0;
+    size_t skipped_bytes = 0;
+    for (size_t si = 0; si < shards.size(); ++si) {
+        std::vector<PlannedTensor> planned;
+        planned.reserve(shards[si].tensors.size());
+        for (const auto& [name, e] : shards[si].tensors) {
+            StreamTensorTarget tgt;
+            if (resolve_qwen4_stream_target(name, e, W, num_layers, skip_engram, h_gu_s2, h_dn_s2, tgt)) {
+                planned.push_back({shards[si].data_base_offset + e.offset_start,
+                                   shards[si].data_base_offset + e.offset_end, tgt});
+            } else {
+                ++skipped_tensors;
+                skipped_bytes += e.nbytes();
+            }
+        }
+        auto segs = build_http_stream_segments(
+            base_url + "/" + shard_names[si], shard_names[si], std::move(planned),
+            2ULL * 1024 * 1024, 512ULL * 1024 * 1024);
+        for (auto& s : segs) all_segments.push_back(std::move(s));
+    }
+
+    if (verbose && skipped_bytes > 0) {
+        std::printf("[qwen4-stream] Skipped %zu unused tensors (%.2f GiB visual/mtp/scales never downloaded!)\n",
+                    skipped_tensors, skipped_bytes / 1073741824.0);
+        std::fflush(stdout);
+    }
+
+    // 4. Stream all segments straight into Host RAM + L4 VRAM in parallel!
+    HttpStreamStats st = execute_http_stream_segments(
+        std::move(all_segments), http_streams, hf_token, verbose, "qwen4-stream");
+
+    // 5. Upload batched weight_scale_2 arrays
+    for (int l = 0; l < num_layers; ++l) {
+        CHECK_CUDA(cudaMemcpy(W.layers[l].moe.experts.gate_up_s2, h_gu_s2[l].data(),
+                              h_gu_s2[l].size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(W.layers[l].moe.experts.down_s2, h_dn_s2[l].data(),
+                              h_dn_s2[l].size() * sizeof(float), cudaMemcpyHostToDevice));
+        st.gpu_bytes_uploaded += (h_gu_s2[l].size() + h_dn_s2[l].size()) * sizeof(float);
+    }
+
+    // 6. Verify expected tensor counts
+    size_t expected_gpu = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        expected_gpu += 8;
+        expected_gpu += cfg.is_full_attn(l) ? 13 : 12;
+        if (l == cfg.ple_layer_idx) expected_gpu += 6;
+        expected_gpu += 8;
+        expected_gpu += (size_t)cfg.num_experts * 9;
+    }
+    if (num_layers == cfg.num_hidden_layers) expected_gpu += 4;
+
+    if (verbose) {
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        double mbps = (dt > 0.0) ? (st.bytes_downloaded / 1048576.0 / dt) : 0.0;
+        std::printf("[qwen4-stream] Complete in %.2fs (%.0f MB/s) | DL: %.2f GiB | GPU: %.2f GiB (%zu/%zu) | Host: %zu | Disk: 0 B\n",
+                    dt, mbps, st.bytes_downloaded / 1073741824.0, st.gpu_bytes_uploaded / 1073741824.0,
+                    st.gpu_tensors, expected_gpu, st.host_tensors);
+        std::fflush(stdout);
+    }
+    if (st.gpu_tensors < expected_gpu) {
+        std::fprintf(stderr, "[l4-engine] ERROR: Streamed only %zu GPU tensors, expected at least %zu!\n",
+                     st.gpu_tensors, expected_gpu);
+        std::exit(1);
+    }
+}
+
+} // namespace
+
 void load_qwen4_safetensors(
     const std::string& model_dir,
     Qwen4Weights& W,
     int max_layers,
     bool skip_engram,
-    bool verbose)
+    bool verbose,
+    int http_streams,
+    const std::string& hf_token)
 {
-    auto t0 = std::chrono::steady_clock::now();
     const auto& cfg = W.cfg;
     const int num_layers = (max_layers > 0 && max_layers < cfg.num_hidden_layers)
                                ? max_layers
                                : cfg.num_hidden_layers;
+
+    if (is_remote_model_source(model_dir)) {
+        load_qwen4_safetensors_http(model_dir, W, num_layers, skip_engram, verbose, http_streams, hf_token);
+        return;
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
 
     // Collect all .safetensors files in sorted order
     std::vector<std::string> shard_paths;

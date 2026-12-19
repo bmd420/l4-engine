@@ -147,6 +147,43 @@ void run_test_fp4_unpack() {
     for (int i = 0; i < 16; ++i) ref[i] = fp4_e2m1_to_f32_host((uint8_t)i);
     report_test("fp4_e2m1 -> bf16 prmt.b32 (16/16)", compare_f32(ref, hb), 1.0, 0.0);
     report_test("fp4_e2m1 -> fp16 prmt.b32 (16/16)", compare_f32(ref, hh), 1.0, 0.0);
+
+    // Exhaustive bit-exact verification of fast IEEE-754 bit-level f32_to_fp8_e4m3_host across all 65,536 BF16 values!
+    {
+        auto ref_fp8 = [](float x) -> uint8_t {
+            if (std::isnan(x)) return 0x7Fu;
+            uint32_t ux; std::memcpy(&ux, &x, 4);
+            uint8_t sign = (uint8_t)((ux >> 24) & 0x80u);
+            float ax = std::fabs(x);
+            if (ax >= 448.0f) return sign | 0x7Eu;
+            if (ax < 0.0009765625f) return sign;
+            if (ax < 0.015625f) {
+                int m = (int)std::nearbyintf(ax * 512.0f);
+                if (m <= 0) return sign;
+                if (m >= 8) return sign | (1u << 3);
+                return sign | (uint8_t)m;
+            }
+            int e;
+            float frac = std::frexp(ax, &e);
+            int exp_unbiased = e - 1;
+            int m = (int)std::nearbyintf((frac * 2.0f - 1.0f) * 8.0f);
+            if (m == 8) { m = 0; exp_unbiased += 1; }
+            int exp_biased = exp_unbiased + 7;
+            if (exp_biased >= 15 && m >= 7) return sign | 0x7Eu;
+            if (exp_biased > 15) return sign | 0x7Eu;
+            return sign | (uint8_t)((exp_biased << 3) | (m & 7));
+        };
+        int mismatches = 0;
+        for (uint32_t b = 0; b < 65536; ++b) {
+            float v = bf16_bits_to_f32((uint16_t)b);
+            if (f32_to_fp8_e4m3_host(v) != ref_fp8(v)) ++mismatches;
+        }
+        if (f32_to_fp8_e4m3_host(0.0009765625f) != 0x00u) ++mismatches;
+        if (f32_to_fp8_e4m3_host(0.0009765625f * 1.001f) != 0x01u) ++mismatches;
+        std::printf("  [%-34s] exact_65536_bf16_mismatches=%d -> %s\n",
+                    "f32_to_fp8_e4m3_host (bit-exact)", mismatches, mismatches == 0 ? "PASS" : "FAIL");
+        if (mismatches != 0) std::exit(1);
+    }
     CHECK_CUDA(cudaFree(d_b));
     CHECK_CUDA(cudaFree(d_h));
 }

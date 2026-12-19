@@ -19,9 +19,10 @@
 4. **Unified Speculator (Shortlist MTP + Block-Diffusion DSpark/DFlash 2)**
    - **Qwen4:** Quantize `lm_head` to FP8 (`474 MiB`) for exact batched verification, and pin a **32 MB FP8 Top-16K Vocabulary Shortlist** in L4's persisting L2 cache during sequential MTP draft steps (slashing draft `lm_head` cost by ~16x while keeping verification 100% exact). Quantize MTP's 256 experts to NVFP4 on-the-fly (`1.60 GiB -> 0.48 GiB`).
    - **Inkling 2 Mini / Qwen4 DFlash:** Support parallel block-diffusion drafting (`DSpark` / `DFlash 2`, 7 tokens/pass) feeding the same 58-SM expert-coalesced verifier (Exact default + optional `MoE-Spec` tail-budgeting mode).
-5. **Zero-Disk, Zero-JIT Streaming Colab Wheel**
-   - Precompiled `-arch=sm_89` `.cubin` inside a `<10 MB` Python wheel.
-   - Multi-stream HTTP Safetensors loader repacks fragmented expert tensors (e.g., 124,267 tensors in Qwen4) into contiguous `[256, ...]` GPU buffers on-the-fly on 6 Cascade Lake cores → pinned DMA straight to L4 VRAM, bypassing slow virtualized disk.
+5. **Zero-Disk, Zero-JIT Streaming Colab Wheel (Milestone 3A Verified)**
+   - Precompiled `-arch=sm_89` `cp312-abi3` Python wheel (`0.90 MiB`, installs in `0.61s`, zero PyTorch / zero runtime JIT, `22,369.1 MiB` clean free VRAM inside Python).
+   - Multi-stream `dlopen("libcurl.so.4")` HTTP Range Safetensors loader (`12` parallel streams, header-first gap coalescing skipping `2.43 GiB` unused `visual`/`mtp` over the wire, per-worker double-buffered pinned async HtoD DMA, streaming strip FP8 quantization, automatic mid-stream Range resume) streams `39.90 GiB` Qwen4 + `0.74 GiB` DFlash2 directly into `MADV_HUGEPAGE` Host RAM + L4 `StaticVramSlab` in **`40.79s` (`1,169 MB/s` sustained, `+0.0 MiB` disk)**.
+   - Thin zero-PyTorch Python package (`python/l4_engine/`: Rust `tokenizers` + `jinja2` Qwen4 ChatML/thinking renderer + `ThreadingHTTPServer` OpenAI-compatible `/v1/chat/completions` SSE server).
 
 ## 2. Target Model Static VRAM Slab Maps (`21.845 GiB` = `22,369 MiB` Clean Free Budget)
 
@@ -37,7 +38,7 @@
   - **`DFlash2` FP8 + NVFP4 KV (`max_seq=32,768`):** `20,151.23 MiB` slab (`states=271.56 MiB`, `scratch=71.99 MiB`), peak **`20,380 / 22,563 MiB` (`2,183 MiB` free)** — `4×` context window for `+40 MiB` VRAM!
   - **Key `M=8` Verify Kernels:** `bf16_gemv_kernel<8>` (`router`/`index_qk`), `bf16_gemv_coop_row_kernel` (`block_inject`/`shared_gate`), `fp8_b128_gemv_coop_row_kernel` (`mHC down`), `fp8_b128_gemv_k256_kernel` (`mHC up`, 16-lane half-warp), hybrid `MoE M=8` (`nvfp4_moe_gate_up_silu_coal_kernel` + `nvfp4_mma_moe_prefill_kernel<false,true>` = `233.9 GB/s` cold).
   - **Draft Head Finding:** After 2-stage `topk_logits` (`22.2×`) + FlashDecoding draft GQA (`8.5×`), Full 248K FP8 draft head (`4.58–5.53 ms`) outperformed the naive `0..16383` 32 MiB persisting-L2 shortlist everywhere while saving `32 MiB` VRAM (`--dflash2-shortlist` remains available for future frequency-ordered vocab tables).
-- **Host RAM (`51 GiB` available):** `19.11 GiB` FP8 Engram (128 shards, precomputed 256-entry FP8→BF16 LUT) + `0.95 GiB` `embed_tokens` + `242.50 MiB` DFlash2 selector codebooks (`posix_fadvise(DONTNEED)` drops shard page cache on load).
+- **Host RAM (`51 GiB` available, `MADV_HUGEPAGE` zero-prefill `HostBuffer<T>`):** `19.11 GiB` FP8 Engram (128 shards, precomputed 256-entry FP8→BF16 LUT) + `0.95 GiB` `embed_tokens` + `242.50 MiB` DFlash2 selector codebooks (zero-disk HTTP streaming writes directly into hugepage host buffers; local disk mode uses `posix_fadvise(DONTNEED)`).
 
 ### Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini` + Bundled DSpark)
 - **Weights (L4 VRAM):** `~17.32 GiB` (`14.594` NVFP4/MXFP8 routed experts + `1.350` BF16 attention + `0.862` BF16 `lm_head` + `0.606` DSpark `mtp.safetensors` + `0.110` routers/AttnRes/cross-pass; Vision `0.593` & `embed` `0.862` in Host RAM).

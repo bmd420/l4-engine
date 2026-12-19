@@ -10,6 +10,7 @@
 #include "../host/host_tables.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -35,7 +36,24 @@ struct RunnerOptions {
     bool dflash2_shortlist = false;// Full 248K FP8 draft head by default; optional 32 MiB L2 shortlist
     int dflash2_shortlist_size = 16384;
     bool dflash2_tap_hc_mean = false; // false = attn_in_next [20,24,28,32,36]; true = mean(4 HC) post [19,23,27,31,35]
+
+    // Zero-disk HTTP streaming loader options (used automatically when model_dir/dflash2_dir is an HF repo or URL)
+    int http_streams = 12;
+    std::string hf_token;          // Optional HF Bearer token (defaults to HF_TOKEN env var; never printed)
 };
+
+struct SamplingParams {
+    int max_new_tokens = 256;
+    float temperature = 0.0f;      // 0.0 = exact greedy (enables DFlash2 fast path!)
+    float top_p = 1.0f;            // nucleus threshold in (0, 1]
+    int top_k = 20;                // GPU top-K pool (1..64; 0 -> 64)
+    uint64_t seed = 42;
+    bool stop_on_eos = true;
+    std::vector<int64_t> stop_token_ids; // extra stop token IDs (e.g. Qwen4 <|im_end|>=248046, <|endoftext|>=248044)
+};
+
+// Streaming callback invoked immediately on each emitted token; return false to abort generation early.
+using TokenCallback = std::function<bool(int64_t token_id)>;
 
 struct StepTiming {
     double prefill_ms = 0.0;
@@ -82,6 +100,14 @@ public:
         int dump_layer = -1,
         std::vector<float>* dump_out = nullptr);
 
+    // Unified streaming generation API (supports greedy DFlash2, M=1 CUDA Graph, GPU top-k/top-p sampling,
+    // custom stop_token_ids, and real-time per-token callback with early abort).
+    std::vector<int64_t> generate(
+        const std::vector<int64_t>& prompt_ids,
+        const SamplingParams& params,
+        StepTiming* timing = nullptr,
+        const TokenCallback& on_token = nullptr);
+
     int current_pos() const { return pos_; }
     const Qwen4Config& config() const { return cfg_; }
     const StaticVramSlab& slab() const { return slab_; }
@@ -104,7 +130,11 @@ private:
         const std::vector<int64_t>& prompt_ids,
         int max_new_tokens,
         StepTiming* timing,
-        bool stop_on_eos);
+        bool stop_on_eos,
+        const std::vector<int64_t>* extra_stop_ids = nullptr,
+        const TokenCallback& on_token = nullptr);
+
+    int32_t sample_from_current_logits(const SamplingParams& params, uint64_t& rng_state);
 
     Qwen4Config cfg_;
     DFlash2Config df_cfg_;
@@ -183,6 +213,14 @@ private:
     int32_t*       s_argmax_ids_ = nullptr;
     int32_t*       s_argmax_out_ = nullptr;
     int32_t*       h_argmax_pinned_ = nullptr;
+
+    // Fast GPU Top-K (K <= 64) sampling scratch (16 KiB VRAM + 512 B pinned host RAM)
+    int32_t*       s_samp_ids_ = nullptr;
+    float*         s_samp_vals_ = nullptr;
+    int32_t*       s_samp_part_ids_ = nullptr;
+    float*         s_samp_part_vals_ = nullptr;
+    int32_t*       h_samp_ids_ = nullptr;
+    float*         h_samp_vals_ = nullptr;
 
     // DFlash2 scratch, aux taps, shortlist, and exact rollback buffers
     __nv_bfloat16* s_aux_hidden_ = nullptr;     // [max_prefill_chunk, 10240]

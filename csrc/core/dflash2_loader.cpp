@@ -1,7 +1,8 @@
 // csrc/core/dflash2_loader.cpp
-// Bare-metal loader for RadixArk/Qwen4-35B-A3B-Dflash2 (model.safetensors, 81 BF16 tensors).
+// Bare-metal dual-mode loader (local mmap + zero-disk HTTP Range streaming) for RadixArk/Qwen4-35B-A3B-Dflash2.
 // Quantizes dense projections to Block-128 FP8 on-the-fly (510 MiB -> 255 MiB VRAM) and parks
 // candidate_selector codebooks (242.5 MiB) in Host RAM!
+#include "http_stream_loader.hpp"
 #include "safetensors_loader.hpp"
 
 #include <chrono>
@@ -84,7 +85,112 @@ struct DFMappedFile {
 
 } // namespace
 
-void load_dflash2_safetensors(const std::string& dflash_dir, DFlash2Weights& D, bool verbose) {
+void load_dflash2_safetensors_http(
+    const std::string& dflash_source,
+    DFlash2Weights& D,
+    bool verbose,
+    int http_streams,
+    const std::string& hf_token)
+{
+    auto t0 = std::chrono::steady_clock::now();
+    const std::string base_url = resolve_remote_base_url(dflash_source);
+    const std::string shard_url = base_url + "/model.safetensors";
+    SafetensorsShard shard = fetch_remote_safetensors_header(shard_url, "dflash2/model.safetensors", hf_token);
+
+    const auto& c = D.cfg;
+    const int H = c.hidden_size, I = c.intermediate_size;
+    const int QD = c.num_attention_heads * c.head_dim;
+    const int KVD = c.num_key_value_heads * c.head_dim;
+    const int conv_out = 2 * c.conv_kernel_size * c.conv_num_groups;
+
+    std::vector<PlannedTensor> planned;
+    planned.reserve(shard.tensors.size());
+
+    auto add_raw = [&](const SafetensorEntry& e, void* dst, bool is_gpu) {
+        planned.push_back({shard.data_base_offset + e.offset_start,
+                           shard.data_base_offset + e.offset_end,
+                           {is_gpu ? StreamTargetKind::GPU_RAW : StreamTargetKind::HOST_RAW,
+                            dst, nullptr, 0, 0, e.nbytes(), is_gpu}});
+    };
+    auto add_lin = [&](const SafetensorEntry& e, const FP8Block128Weight& wf, __nv_bfloat16* wb, int N, int K) {
+        if (e.nbytes() != (size_t)N * K * 2) {
+            std::fprintf(stderr, "[dflash2-stream] Linear size mismatch: got %zu expected %zu (%dx%d)\n",
+                         e.nbytes(), (size_t)N * K * 2, N, K);
+            std::exit(1);
+        }
+        if (D.is_fp8) {
+            planned.push_back({shard.data_base_offset + e.offset_start,
+                               shard.data_base_offset + e.offset_end,
+                               {StreamTargetKind::GPU_FP8_B128, wf.w, wf.scale_inv, N, K, e.nbytes(), true}});
+        } else {
+            add_raw(e, wb, true);
+        }
+    };
+
+    for (const auto& [name, e] : shard.tensors) {
+        if (name == "fc.weight") add_lin(e, D.fc_fp8, D.fc_bf16, H, c.num_target_layers * H);
+        else if (name == "hidden_norm.weight") add_raw(e, D.hidden_norm, true);
+        else if (name == "norm.weight") add_raw(e, D.norm, true);
+        else if (name == "candidate_selector.hidden_projection.weight") add_raw(e, D.selector_hidden_proj, true);
+        else if (name == "candidate_selector.predecessor_codebook") {
+            D.pred_codebook_bf16.resize(e.nbytes() / 2);
+            add_raw(e, D.pred_codebook_bf16.data(), false);
+        } else if (name == "candidate_selector.successor_codebook") {
+            D.succ_codebook_bf16.resize(e.nbytes() / 2);
+            add_raw(e, D.succ_codebook_bf16.data(), false);
+        } else {
+            int l = -1; std::string rem;
+            if (!df_parse_layer(name, l, rem) || l < 0 || l >= c.num_hidden_layers) continue;
+            auto& lw = D.layers[l];
+            if (rem == "input_layernorm.weight") add_raw(e, lw.input_layernorm, true);
+            else if (rem == "post_attention_layernorm.weight") add_raw(e, lw.post_attention_layernorm, true);
+            else if (rem == "self_attn.q_norm.weight") add_raw(e, lw.q_norm, true);
+            else if (rem == "self_attn.k_norm.weight") add_raw(e, lw.k_norm, true);
+            else if (rem == "attention_conv.base_kernel") add_raw(e, lw.attn_conv.base_kernel, true);
+            else if (rem == "attention_conv.kernel_projection.weight") add_lin(e, lw.attn_conv.kernel_proj_fp8, lw.attn_conv.kernel_proj_bf16, conv_out, H);
+            else if (rem == "mlp_conv.base_kernel") add_raw(e, lw.mlp_conv.base_kernel, true);
+            else if (rem == "mlp_conv.kernel_projection.weight") add_lin(e, lw.mlp_conv.kernel_proj_fp8, lw.mlp_conv.kernel_proj_bf16, conv_out, H);
+            else if (rem == "self_attn.q_proj.weight") add_lin(e, lw.q_proj_fp8, lw.q_proj_bf16, QD, H);
+            else if (rem == "self_attn.k_proj.weight") add_lin(e, lw.k_proj_fp8, lw.k_proj_bf16, KVD, H);
+            else if (rem == "self_attn.v_proj.weight") add_lin(e, lw.v_proj_fp8, lw.v_proj_bf16, KVD, H);
+            else if (rem == "self_attn.o_proj.weight") add_lin(e, lw.o_proj_fp8, lw.o_proj_bf16, H, QD);
+            else if (rem == "mlp.gate_proj.weight") add_lin(e, lw.gate_proj_fp8, lw.gate_proj_bf16, I, H);
+            else if (rem == "mlp.up_proj.weight")   add_lin(e, lw.up_proj_fp8,   lw.up_proj_bf16,   I, H);
+            else if (rem == "mlp.down_proj.weight") add_lin(e, lw.down_proj_fp8, lw.down_proj_bf16, H, I);
+        }
+    }
+
+    auto segs = build_http_stream_segments(
+        shard_url, "dflash2/model.safetensors", std::move(planned),
+        2ULL * 1024 * 1024, 128ULL * 1024 * 1024);
+    HttpStreamStats st = execute_http_stream_segments(
+        std::move(segs), http_streams, hf_token, verbose, "dflash2-stream");
+
+    size_t loaded = st.gpu_tensors + st.host_tensors;
+    if (loaded < 81) {
+        std::fprintf(stderr, "[dflash2-stream] ERROR: Streamed only %zu / 81 expected tensors!\n", loaded);
+        std::exit(1);
+    }
+    if (verbose) {
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("[dflash2-stream] Streamed %zu tensors in %.2fs | VRAM: %.2f MiB (%s) | Host codebooks: %.2f MiB | Disk: 0 B\n",
+                    loaded, dt, st.gpu_bytes_uploaded / 1048576.0, D.is_fp8 ? "FP8" : "BF16",
+                    (D.pred_codebook_bf16.size() + D.succ_codebook_bf16.size()) * 2.0 / 1048576.0);
+        std::fflush(stdout);
+    }
+}
+
+void load_dflash2_safetensors(
+    const std::string& dflash_dir,
+    DFlash2Weights& D,
+    bool verbose,
+    int http_streams,
+    const std::string& hf_token)
+{
+    if (is_remote_model_source(dflash_dir)) {
+        load_dflash2_safetensors_http(dflash_dir, D, verbose, http_streams, hf_token);
+        return;
+    }
     auto t0 = std::chrono::steady_clock::now();
     std::string filepath = dflash_dir + "/model.safetensors";
     SafetensorsShard shard = parse_safetensors_header(filepath);

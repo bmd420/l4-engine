@@ -1,5 +1,6 @@
 // csrc/core/safetensors_loader.hpp
-// Zero-PyTorch C++20 safetensors parser and loader for willyb23/Qwen4-35B-A3B-NVFP4-FP8-Dense.
+// Zero-PyTorch C++20 safetensors parser & dual-mode loader (local mmap + zero-disk HTTP Range streaming)
+// for Qwen4-35B-A3B (willyb23 NVFP4 + FP8-Dense) and RadixArk DFlash2.
 #pragma once
 
 #include "dflash2_weights.hpp"
@@ -27,24 +28,39 @@ struct SafetensorsShard {
     std::unordered_map<std::string, SafetensorEntry> tensors;
 };
 
-// Parse the JSON header of a single .safetensors file (zero external JSON deps).
+// Parse safetensors JSON header directly from an in-memory buffer (zero external JSON deps).
+SafetensorsShard parse_safetensors_header_bytes(
+    const char* json_data,
+    size_t json_len,
+    size_t data_base_offset,
+    const std::string& label);
+
+// Parse the JSON header of a single local .safetensors file.
 SafetensorsShard parse_safetensors_header(const std::string& filepath);
 
-// Load all Qwen4-35B-A3B weights from a directory containing model-*.safetensors
-// into pre-allocated `weights` (device pointers in StaticVramSlab + host RAM tables).
-// `max_layers`: if > 0, only load layers [0..max_layers-1] (useful for single-layer parity tests).
-// `skip_engram`: if true, skip the 19.11 GiB ngram_embedding shards (for fast Layer 0 tests).
+// Returns true if `source` is a remote HTTP(S) URL or HF repo ID rather than an existing local directory.
+bool is_remote_model_source(const std::string& source);
+
+// Convert an HF repo ID ("owner/repo", "hf://owner/repo@rev") or "http(s)://..." into a base URL.
+std::string resolve_remote_base_url(const std::string& source);
+
+// Load all Qwen4-35B-A3B weights from EITHER a local directory OR a remote HF repo / HTTP base URL
+// (zero-disk streaming straight into Host RAM + L4 StaticVramSlab!).
 void load_qwen4_safetensors(
-    const std::string& model_dir,
+    const std::string& model_source,
     Qwen4Weights& weights,
     int max_layers = -1,
     bool skip_engram = false,
-    bool verbose = true);
+    bool verbose = true,
+    int http_streams = 12,
+    const std::string& hf_token = "");
 
-// Load RadixArk/Qwen4-35B-A3B-Dflash2 model.safetensors into pre-allocated `dflash` slab + host codebooks.
+// Load RadixArk/Qwen4-35B-A3B-Dflash2 from EITHER a local directory OR a remote HF repo / HTTP base URL.
 void load_dflash2_safetensors(
-    const std::string& dflash_dir,
+    const std::string& dflash_source,
     DFlash2Weights& dflash,
-    bool verbose = true);
+    bool verbose = true,
+    int http_streams = 12,
+    const std::string& hf_token = "");
 
 } // namespace l4

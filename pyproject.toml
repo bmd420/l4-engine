@@ -1,0 +1,34 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "l4-engine"
+version = "0.3.0"
+description = "Bare-metal zero-PyTorch CUDA sm_89 inference engine for Qwen4-35B-A3B on Google Colab NVIDIA L4"
+readme = "DESIGN.md"
+requires-python = ">=3.10"
+dependencies = [
+    "tokenizers>=0.20",
+    "jinja2>=3.1",
+]
+
+[project.scripts]
+l4-serve = "l4_engine.server:main"
+
+[tool.scikit-build]
+cmake.build-type = "Release"
+cmake.args = [
+    "-DL4_BUILD_PYTHON=ON",
+    "-DL4_BUILD_PROBES=OFF",
+    "-DL4_BUILD_TESTS=OFF",
+    "-DL4_BUILD_CLI=OFF",
+]
+wheel.packages = ["python/l4_engine"]
+wheel.py-api = "cp312"
+sdist.include = [
+    "CMakeLists.txt",
+    "csrc/**",
+    "python/**",
+    "DESIGN.md",
+]

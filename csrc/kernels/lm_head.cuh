@@ -230,7 +230,7 @@ __global__ void topk_logits_stage1_kernel(
 
     __shared__ float s_v[8];
     __shared__ int32_t s_i[8];
-    __shared__ int32_t picked[32];
+    __shared__ int32_t picked[64];
 
     for (int k = 0; k < K; ++k) {
         float bv = -1e38f;
@@ -286,7 +286,7 @@ __global__ void topk_logits_stage2_kernel(
     __shared__ float s_v[8];
     __shared__ int32_t s_i[8];
     __shared__ int32_t s_p[8];
-    __shared__ int32_t picked[32];
+    __shared__ int32_t picked[64];
 
     for (int k = 0; k < K; ++k) {
         float bv = -1e38f;
@@ -342,7 +342,7 @@ __global__ void topk_logits_batch_kernel(
 
     __shared__ float s_v[8];
     __shared__ int32_t s_i[8];
-    __shared__ int32_t picked[32]; // K <= 32
+    __shared__ int32_t picked[64]; // K <= 32
 
     for (int k = 0; k < K; ++k) {
         float bv = -1e38f;
