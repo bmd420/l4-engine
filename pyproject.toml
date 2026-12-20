@@ -9,7 +9,7 @@ description = "Bare-metal zero-PyTorch CUDA sm_89 inference engine for Qwen4-35B
 readme = "DESIGN.md"
 requires-python = ">=3.12"
 dependencies = [
-    "tokenizers>=0.20",
+    "tokenizers>=0.20,<1.0",
     "jinja2>=3.1",
 ]
 
