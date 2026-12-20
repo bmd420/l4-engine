@@ -265,7 +265,7 @@ def _make_handler(
                 raise ValueError("`messages` must be a non-empty list of objects")
 
             sp = _parse_sampling_args(body, default_max_tokens=512, max_output_tokens=max_output_tokens)
-            reasoning_effort = body.get("reasoning_effort", "off")
+            reasoning_effort = body.get("reasoning_effort") or "off"
             enable_thinking = body.get("enable_thinking")
             tools = body.get("tools")
 
@@ -572,6 +572,7 @@ def main() -> None:
         nvfp4_kv=args.nvfp4_kv,
         kv_vram_tokens=args.kv_vram_tokens,
         http_streams=args.http_streams,
+        hf_token=os.environ.get("HF_TOKEN", ""),
         verbose=not args.quiet,
     )
     with Qwen4Engine(config=cfg) as eng:

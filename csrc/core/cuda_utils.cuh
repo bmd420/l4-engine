@@ -76,6 +76,36 @@ constexpr size_t align_up(size_t n, size_t alignment) {
     return (n + alignment - 1) & ~(alignment - 1);
 }
 
+// RAII wrapper for cudaHostAlloc / cudaFreeHost so exception paths never leak pinned RAM.
+struct PinnedHostGuard {
+    uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+
+    PinnedHostGuard() = default;
+    explicit PinnedHostGuard(size_t nbytes, unsigned int flags = cudaHostAllocDefault) {
+        allocate(nbytes, flags);
+    }
+    ~PinnedHostGuard() { release(); }
+
+    PinnedHostGuard(const PinnedHostGuard&) = delete;
+    PinnedHostGuard& operator=(const PinnedHostGuard&) = delete;
+
+    void allocate(size_t nbytes, unsigned int flags = cudaHostAllocDefault) {
+        release();
+        if (nbytes > 0) {
+            CHECK_CUDA(cudaHostAlloc(&ptr, nbytes, flags));
+            bytes = nbytes;
+        }
+    }
+    void release() noexcept {
+        if (ptr) {
+            CHECK_CUDA_WARN(cudaFreeHost(ptr));
+            ptr = nullptr;
+            bytes = 0;
+        }
+    }
+};
+
 // ============================================================================
 // Device-side exact FP4 E2M1 -> FP16 / BF16 register unpack (sm_89 prmt.b32)
 // ============================================================================

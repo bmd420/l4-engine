@@ -4,8 +4,11 @@
 // FP8 block-128 dense TC GEMMs (qkv/z/out/q/o), and mHC projections.
 #include "core/cuda_utils.cuh"
 #include "kernels/gdn_linear_attn.cuh"
+#include "kernels/gemm_bf16.cuh"
 #include "kernels/gemm_fp8_b128.cuh"
+#include "kernels/mhc.cuh"
 #include "kernels/nvfp4_moe.cuh"
+#include "kernels/rmsnorm.cuh"
 
 #include <cstdio>
 #include <cstdlib>
@@ -139,38 +142,66 @@ static void run_m(int M, const uint4* d_flush, size_t flush_u4, uint32_t* d_sink
         detail::build_moe_tasks_kernel<<<1, 256, 0, s>>>(d_tids, d_tw, d_tasks, d_stoks, d_spairs, d_sw, d_nt, M);
     });
     float t_gu = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
-        detail::nvfp4_mma_moe_prefill_kernel<true, false><<<L4_SM_COUNT * 2, 128, 0, s>>>(
+        detail::nvfp4_mma_moe_prefill_kernel<true, false><<<L4_SM_COUNT * 4, 128, 0, s>>>(
             dx, d_guw, d_gus, d_gus2, d_tasks, d_nt, d_stoks, d_spairs, d_sw, d_gu, 1024, 2048);
     });
     float t_act = time_cold(2, 10, d_flush, flush_u4, d_sink, s, [&]() {
-        int n = M * 8 * 512;
-        detail::moe_gate_up_act_prefill_kernel<<<(n + 255) / 256, 256, 0, s>>>(d_gu, d_inter, M * 8, 512);
+        int n8 = M * 8 * (512 >> 3);
+        detail::moe_gate_up_act_prefill_kernel<<<(n8 + 255) / 256, 256, 0, s>>>(d_gu, d_inter, M * 8, 512);
     });
     float t_dn = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
-        detail::nvfp4_mma_moe_prefill_kernel<false, true><<<L4_SM_COUNT * 2, 128, 0, s>>>(
+        detail::nvfp4_mma_moe_prefill_kernel<false, true><<<L4_SM_COUNT * 4, 128, 0, s>>>(
             d_inter, d_dnw, d_dns, d_dns2, d_tasks, d_nt, d_stoks, d_spairs, d_sw, d_dn, 2048, 512);
     });
     float t_red = time_cold(2, 10, d_flush, flush_u4, d_sink, s, [&]() {
-        int n = M * 2048;
-        detail::moe_reduce_prefill_kernel<<<(n + 255) / 256, 256, 0, s>>>(d_dn, d_sh, d_sg, dout, M, 2048);
+        int n8 = M * (2048 >> 3);
+        detail::moe_reduce_prefill_kernel<<<(n8 + 255) / 256, 256, 0, s>>>(d_dn, d_sh, d_sg, dout, M, 2048);
     });
     float t_gdn_conv = time_cold(2, 10, d_flush, flush_u4, d_sink, s, [&]() {
-        detail::gdn_causal_conv1d_silu_kernel<<<8192 / 256, 256, 0, s>>>(d_qkv, d_cw, d_cs, nullptr, nullptr, M, 8192, true);
+        dim3 cgrid((8192 / 8 + 255) / 256, (M + 15) / 16);
+        detail::gdn_causal_conv1d_silu_prefill_kernel<<<cgrid, 256, 0, s>>>(d_qkv, d_cw, d_cs, d_y8k, M, 8192);
+        detail::gdn_conv_state_update_prefill_kernel<<<(8192 / 8 + 255) / 256, 256, 0, s>>>(d_qkv, d_cs, M, 8192);
     });
     float t_gdn_rec = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
-        detail::gdn_recurrent_step_kernel<<<dim3(4, 32), 128, 0, s>>>(d_qkv, d_a, d_b, d_A, d_dt, d_st, d_core, M, true);
+        detail::gdn_chunk16_prefill_kernel<<<dim3(4, 32), 128, 0, s>>>(d_qkv, d_a, d_b, d_A, d_dt, d_st, d_core, M);
     });
     FP8Block128Weight w8k{d_fp8_8k2k, d_sc_8k2k, 8192, 2048};
     FP8Block128Weight w2k4k{d_fp8_2k4k, d_sc_2k4k, 2048, 4096};
     FP8Block128Weight wmhc{d_fp8_256_8k, d_sc_256_8k, 256, 8192};
+    uint8_t* d_xq = nullptr; float *d_sx = nullptr, *d_sk = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_xq, (size_t)M * 10240));
+    CHECK_CUDA(cudaMalloc(&d_sx, (size_t)M * 80 * 4));
+    CHECK_CUDA(cudaMalloc(&d_sk, (size_t)8 * M * 512 * 4));
+    FP8PrefillScratch fp8_sc{d_xq, d_sx, d_sk, (size_t)M * 10240, (size_t)M * 80, (size_t)8 * M * 512};
+
+    __nv_bfloat16 *d_bf16_w = nullptr, *d_norm_w = nullptr;
+    float* d_bf16_out = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_bf16_w, (size_t)32 * 8192 * 2));
+    CHECK_CUDA(cudaMalloc(&d_norm_w, (size_t)8192 * 2));
+    CHECK_CUDA(cudaMalloc(&d_bf16_out, (size_t)M * 32 * 4));
+    CHECK_CUDA(cudaMemset(d_bf16_w, 0, (size_t)32 * 8192 * 2));
+    CHECK_CUDA(cudaMemset(d_norm_w, 0, (size_t)8192 * 2));
+
     float t_fp8_8k = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
-        launch_gemm_fp8_b128(dx, w8k, d_y8k, M, s, 1.0f, true);
+        launch_gemm_fp8_b128(dx, w8k, d_y8k, M, s, 1.0f, true, &fp8_sc);
     });
     float t_fp8_out = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
-        launch_gemm_fp8_b128(d_core, w2k4k, d_y2k, M, s, 1.0f, true);
+        launch_gemm_fp8_b128(d_core, w2k4k, d_y2k, M, s, 1.0f, true, &fp8_sc);
     });
     float t_mhc_d = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
-        launch_gemm_fp8_b128(d_qkv, wmhc, d_y2k, M, s, 1.0f, true);
+        launch_gemm_fp8_b128(d_qkv, wmhc, d_y2k, M, s, 1.0f, true, &fp8_sc);
+    });
+    float t_bf16_inj = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
+        launch_gemm_bf16_f32out(d_qkv, d_bf16_w, d_bf16_out, M, 4, 8192, s, 0.25f);
+    });
+    float t_bf16_ab = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
+        launch_gemm_bf16_f32out(dx, d_bf16_w, d_bf16_out, M, 32, 2048, s, 1.0f);
+    });
+    float t_bf16_shg = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
+        launch_gemm_bf16_f32out(dx, d_bf16_w, d_bf16_out, M, 1, 2048, s, 1.0f);
+    });
+    float t_hcnorm = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
+        launch_rmsnorm_grouped(d_qkv, d_norm_w, d_y8k, M, 8192, 2048, true, 1e-6f, s);
     });
 
     std::printf("  build_tasks : %.4f ms (x40 = %6.2f ms)\n", t_build, t_build * 40);
@@ -183,8 +214,16 @@ static void run_m(int M, const uint4* d_flush, size_t flush_u4, uint32_t* d_sink
     std::printf("  fp8 8kx2k   : %.4f ms (x40 = %6.2f ms)\n", t_fp8_8k, t_fp8_8k * 40);
     std::printf("  fp8 2kx4k   : %.4f ms (x40 = %6.2f ms)\n", t_fp8_out, t_fp8_out * 40);
     std::printf("  fp8 mhc256  : %.4f ms (x80 = %6.2f ms)\n", t_mhc_d, t_mhc_d * 80);
-    double sum = (t_build + t_gu + t_act + t_dn + t_red) * 40 + (t_gdn_conv + t_gdn_rec) * 30 + (t_fp8_8k + t_fp8_out) * 40 + t_mhc_d * 80;
+    std::printf("  bf16 inj4x8k: %.4f ms (x80 = %6.2f ms)\n", t_bf16_inj, t_bf16_inj * 80);
+    std::printf("  bf16 ab32x2k: %.4f ms (x60 = %6.2f ms)\n", t_bf16_ab, t_bf16_ab * 60);
+    std::printf("  bf16 shg1x2k: %.4f ms (x40 = %6.2f ms)\n", t_bf16_shg, t_bf16_shg * 40);
+    std::printf("  hc_norm 8k  : %.4f ms (x81 = %6.2f ms)\n", t_hcnorm, t_hcnorm * 81);
+    double sum = (t_build + t_gu + t_act + t_dn + t_red) * 40 + (t_gdn_conv + t_gdn_rec) * 30 +
+                 (t_fp8_8k + t_fp8_out) * 40 + t_mhc_d * 80 + t_bf16_inj * 80 + t_bf16_ab * 60 +
+                 t_bf16_shg * 40 + t_hcnorm * 81;
     std::printf("  ACCOUNTED   : %6.2f ms (%.1f tok/s ceiling from these ops)\n", sum, M / (sum / 1000.0));
+    CHECK_CUDA(cudaFree(d_xq)); CHECK_CUDA(cudaFree(d_sx)); CHECK_CUDA(cudaFree(d_sk));
+    CHECK_CUDA(cudaFree(d_bf16_w)); CHECK_CUDA(cudaFree(d_norm_w)); CHECK_CUDA(cudaFree(d_bf16_out));
 
     CHECK_CUDA(cudaFree(dx)); CHECK_CUDA(cudaFree(dout)); CHECK_CUDA(cudaFree(d_gu)); CHECK_CUDA(cudaFree(d_inter));
     CHECK_CUDA(cudaFree(d_dn)); CHECK_CUDA(cudaFree(d_sh)); CHECK_CUDA(cudaFree(d_qkv)); CHECK_CUDA(cudaFree(d_cw));

@@ -201,8 +201,8 @@ void load_dflash2_safetensors(
     }
 
     constexpr size_t STAGE = 16ULL * 1024 * 1024;
-    uint8_t* pinned = nullptr;
-    CHECK_CUDA(cudaHostAlloc(&pinned, STAGE, cudaHostAllocDefault));
+    PinnedHostGuard pinned_guard(STAGE, cudaHostAllocDefault);
+    uint8_t* pinned = pinned_guard.ptr;
 
     auto upload_bytes = [&](void* dst, const void* src, size_t nb) {
         const uint8_t* s = static_cast<const uint8_t*>(src);
@@ -303,7 +303,7 @@ void load_dflash2_safetensors(
         }
     }
 
-    CHECK_CUDA(cudaFreeHost(pinned));
+    pinned_guard.release();
     mf.close();
 
     if (loaded < 81) {

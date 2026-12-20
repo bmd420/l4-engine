@@ -61,19 +61,34 @@ public:
         access.location.id = device_ordinal;
         access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 
+        mapped_bytes_ = 0;
         while (mapped < padded_bytes) {
             size_t chunk = padded_bytes - mapped;
             if (chunk > MAX_CHUNK) chunk = align_up(MAX_CHUNK, granularity_);
             chunk = align_up(chunk, granularity_);
             if (mapped + chunk > padded_bytes) chunk = padded_bytes - mapped;
 
-            CUmemGenericAllocationHandle handle;
-            CHECK_CU(cuMemCreate(&handle, chunk, &prop, 0));
-            CHECK_CU(cuMemMap(base_va_ + mapped, chunk, 0, handle, 0));
+            CUmemGenericAllocationHandle handle = 0;
+            CUresult cr = cuMemCreate(&handle, chunk, &prop, 0);
+            if (cr != CUDA_SUCCESS) {
+                release();
+                CHECK_CU(cr);
+            }
+            CUresult mr = cuMemMap(base_va_ + mapped, chunk, 0, handle, 0);
+            if (mr != CUDA_SUCCESS) {
+                CHECK_CU_WARN(cuMemRelease(handle));
+                release();
+                CHECK_CU(mr);
+            }
             handles_.push_back({handle, mapped, chunk});
             mapped += chunk;
+            mapped_bytes_ = mapped;
         }
-        CHECK_CU(cuMemSetAccess(base_va_, padded_bytes, &access, 1));
+        CUresult ar = cuMemSetAccess(base_va_, padded_bytes, &access, 1);
+        if (ar != CUDA_SUCCESS) {
+            release();
+            CHECK_CU(ar);
+        }
         offset_ = 0;
     }
 
@@ -105,7 +120,9 @@ public:
 
     void release() {
         if (base_va_ != 0) {
-            CHECK_CU_WARN(cuMemUnmap(base_va_, capacity_));
+            if (mapped_bytes_ > 0) {
+                CHECK_CU_WARN(cuMemUnmap(base_va_, mapped_bytes_));
+            }
             for (const auto& h : handles_) {
                 CHECK_CU_WARN(cuMemRelease(h.handle));
             }
@@ -113,6 +130,7 @@ public:
             handles_.clear();
             base_va_ = 0;
             capacity_ = 0;
+            mapped_bytes_ = 0;
             offset_ = 0;
         }
     }
@@ -125,6 +143,7 @@ private:
     };
     CUdeviceptr base_va_ = 0;
     size_t capacity_ = 0;
+    size_t mapped_bytes_ = 0;
     size_t offset_ = 0;
     size_t granularity_ = 2ULL * 1024 * 1024;
     std::vector<Chunk> handles_;

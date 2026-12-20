@@ -36,8 +36,9 @@ struct RunnerOptions {
     // Optional DFlash2 block-diffusion speculative decoding
     std::string dflash2_dir;
     bool dflash2_fp8 = true;       // Quantize DFlash2 dense backbone to FP8 (255 MiB vs 510 MiB!)
-    bool dflash2_shortlist = false;// Full 248K FP8 draft head by default; optional 32 MiB L2 shortlist
+    bool dflash2_shortlist = false;// Dynamic+Freq 16K L2-pinned shortlist (32 MiB persisting L2, EVICT_FIRST=false)
     int dflash2_shortlist_size = 16384;
+    bool dflash2_adaptive_verify = true; // Confidence-guided adaptive verify M* in {3, 5, 8} (100% exact!)
     bool dflash2_tap_hc_mean = false; // false = attn_in_next [20,24,28,32,36]; true = mean(4 HC) post [19,23,27,31,35]
 
     // Zero-disk HTTP streaming loader options (used automatically when model_dir/dflash2_dir is an HF repo or URL)
@@ -118,7 +119,15 @@ public:
     bool is_paged_kv() const { return qsa_paged_active_; }
     int paged_hot_tokens() const { return qsa_hot_groups_ * 4; }
 
+    // 1-slot Host-RAM prefix checkpoint (~72 MiB Host RAM, +0 MiB VRAM, < 5 ms async restore!)
+    void save_prefix_checkpoint();
+    bool restore_prefix_checkpoint();
+    bool has_prefix_checkpoint() const { return checkpoint_.valid; }
+    const std::vector<int64_t>& committed_tokens() const { return committed_tokens_; }
+
 private:
+    static constexpr int ADAPT_VERIFY_M[3] = {3, 5, 8};
+
     void forward_chunk(
         const int64_t* tokens,
         int M,
@@ -132,8 +141,11 @@ private:
 
     void build_and_launch_decode_graph(int64_t token_id);
     void build_and_launch_draft_graph(const int64_t* blk_ids);
-    void build_and_launch_verify_graph(const int64_t* blk_ids);
-    void mirror_all_paged_kv(int pos_start, int n_tokens);
+    void build_and_launch_verify_graph(const int64_t* blk_ids, int verify_m);
+    void mirror_all_paged_kv(int pos_start, int n_tokens, cudaStream_t s);
+    void init_dynamic_shortlist();
+    void update_shortlist_tokens(const int64_t* toks, int n);
+    void wait_commit_stream();
     std::vector<int64_t> generate_greedy_dflash2(
         const std::vector<int64_t>& prompt_ids,
         int max_new_tokens,
@@ -158,17 +170,21 @@ private:
     DFlash2Weights dflash2_;
     HostTableEngine host_tables_;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t commit_stream_ = nullptr;
+    bool commit_in_flight_ = false;
 
-    // CUDA Graphs for M=1 decode, M=8 DFlash2 draft, and M=8 read-only verify
+    // CUDA Graphs for M=1 decode, M=8 DFlash2 draft, and M in {3, 5, 8} read-only verify
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
     cudaGraph_t draft_graph_ = nullptr;
     cudaGraphExec_t draft_graph_exec_ = nullptr;
-    cudaGraph_t verify_graph_ = nullptr;
-    cudaGraphExec_t verify_graph_exec_ = nullptr;
+    cudaGraph_t verify_graph_[3] = {nullptr, nullptr, nullptr};
+    cudaGraphExec_t verify_graph_exec_[3] = {nullptr, nullptr, nullptr};
     int32_t* d_pos_ = nullptr;
     cudaEvent_t ev_commit0_ = nullptr;
     cudaEvent_t ev_commit1_ = nullptr;
+    cudaEvent_t ev_commit_done_ = nullptr;
+    int qsa_high_water_g_ = -1; // Monotonic max paged KV group ever written (P0-1 fix)
 
     // Persistent sequence state buffers (all inside StaticVramSlab!)
     std::vector<float*> gdn_recurrent_states_;
@@ -287,7 +303,36 @@ private:
     uint8_t*       d_shortlist_w_ = nullptr;    // [shortlist_size, 2048] (32 MiB L2-pinned!)
     float*         d_shortlist_s_ = nullptr;    // [shortlist_size]
     int32_t*       d_shortlist_map_ = nullptr;  // [shortlist_size]
+    int32_t*       d_sl_upd_slots_ = nullptr;   // [shortlist_size] device staging for dynamic shortlist update
+    int32_t*       d_sl_upd_toks_ = nullptr;    // [shortlist_size]
     bool           shortlist_pinned_ = false;
+    int            sl_static_end_ = 0;
+    int            sl_ring_cursor_ = 0;
+    std::vector<uint8_t> sl_present_;
+    std::vector<int32_t> sl_slot_tok_;
+
+    // Multi-turn zero-VRAM prefix reuse + 1-slot Host-RAM state checkpoint
+    std::vector<int64_t> committed_tokens_;
+    struct PrefixCheckpoint {
+        bool valid = false;
+        int pos = 0;
+        int qsa_high_water_g = -1;
+        int64_t engram_prev2 = 0;
+        int64_t engram_prev1 = 0;
+        std::vector<int64_t> tokens;
+        std::vector<std::vector<uint8_t>> gdn_rec;
+        std::vector<std::vector<uint8_t>> gdn_conv;
+        std::vector<uint8_t> ple_conv;
+        std::vector<std::vector<uint8_t>> qsa_k;
+        std::vector<std::vector<uint8_t>> qsa_ks;
+        std::vector<std::vector<uint8_t>> qsa_v;
+        std::vector<std::vector<uint8_t>> qsa_vs;
+        std::vector<std::vector<uint8_t>> qsa_idx_k;
+        std::vector<std::vector<uint8_t>> qsa_idx_ks;
+        std::vector<std::vector<uint8_t>> qsa_idx_tail;
+        std::vector<std::vector<uint8_t>> df_k;
+        std::vector<std::vector<uint8_t>> df_v;
+    } checkpoint_;
 
     // Device pointer tables for single-launch batched speculative commit
     __nv_bfloat16** d_gdn_conv_ptrs_ = nullptr;

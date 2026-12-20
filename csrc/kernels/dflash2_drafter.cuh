@@ -70,50 +70,48 @@ __global__ void dflash2_store_ctx_kv_kernel(
 // Each token t in [0..7] attends to context KV [max(0, pos_anchor + t - (W-1)) .. pos_anchor - 1]
 // PLUS block KV [0 .. t]!
 // Grid: (16, M=8), Block: 128 (1 thread per head_dim element).
-constexpr int DF_GQA_SPLITS = 3; // 2 KV heads x 3 splits x M=8 = 48 CTAs = 1 exact L4 wave!
+constexpr int DF_GQA_SPLITS = 16; // 2 KV heads x 16 splits = 32 CTAs (8x-dedup multi-query, fits s_qsa_part_* [8*16*29]!)
 
-// FlashDecoding Split-K causal sliding-window GQA for DFlash2 block pass (M=8, 16 Q, 2 KV, D=128).
-// Loads each K/V vector ONCE into SMEM across all 8 Q heads sharing a KV head!
-// Zero __syncthreads() inside the warp dot product (pure 5-step __shfl_xor_sync!).
+// 8x-Deduplicated Multi-Query FlashDecoding Split-K causal sliding-window GQA for DFlash2 (M=8, 16 Q, 2 KV, D=128).
+// Loads each K/V vector ONCE into SMEM across ALL 8 query tokens x 8 Q heads (= 64 queries per KV load!).
 __global__ void dflash2_block_gqa_flash_stage1_kernel(
-    const __nv_bfloat16* __restrict__ q,      // [M, 16, 128]
+    const __nv_bfloat16* __restrict__ q,      // [M=8, 16, 128]
     const __nv_bfloat16* __restrict__ k_ring, // [W, 2, 128]
     const __nv_bfloat16* __restrict__ v_ring, // [W, 2, 128]
-    const __nv_bfloat16* __restrict__ k_blk,  // [M, 2, 128]
-    const __nv_bfloat16* __restrict__ v_blk,  // [M, 2, 128]
-    float* __restrict__ part_m,               // [M, 16, num_splits]
-    float* __restrict__ part_l,               // [M, 16, num_splits]
-    float* __restrict__ part_o,               // [M, 16, num_splits, 128]
+    const __nv_bfloat16* __restrict__ k_blk,  // [M=8, 2, 128]
+    const __nv_bfloat16* __restrict__ v_blk,  // [M=8, 2, 128]
+    float* __restrict__ part_m,               // [M=8, 16, num_splits]
+    float* __restrict__ part_l,               // [M=8, 16, num_splits]
+    float* __restrict__ part_o,               // [M=8, 16, num_splits, 128]
     int pos_anchor, const int32_t* __restrict__ d_pos_ptr,
-    int window_size, int num_splits)
+    int window_size, int num_splits, int M)
 {
     constexpr int D = 128;
     constexpr int KV_DIM = 2 * D;
     constexpr int TILE_P = 8;
+    constexpr int MAX_M = 8;
 
     const int kvh = blockIdx.x;
     const int sp = blockIdx.y;
-    const int m = blockIdx.z;
     const int warp_id = threadIdx.x >> 5; // 0..7 -> 8 Q heads sharing kvh
     const int lane_id = threadIdx.x & 31; // 0..31 -> 4 dims/lane
     const int qh = kvh * 8 + warp_id;
 
     const int base_anchor = d_pos_ptr ? *d_pos_ptr : pos_anchor;
-    const int my_pos = base_anchor + m;
-    const int ctx_start = max(0, my_pos - (window_size - 1));
-    const int ctx_len = max(0, base_anchor - ctx_start);
-    const int blk_len = m + 1;
-    const int total_att = ctx_len + blk_len;
+    const int min_ctx_start = max(0, base_anchor - (window_size - 1));
+    const int union_len = (base_anchor + M) - min_ctx_start;
 
-    const int per_split = (total_att + num_splits - 1) / num_splits;
+    const int per_split = (union_len + num_splits - 1) / num_splits;
     const int li_start = sp * per_split;
-    const int li_end = min(total_att, li_start + per_split);
+    const int li_end = min(union_len, li_start + per_split);
 
-    size_t ml_idx = ((size_t)m * 16 + qh) * num_splits + sp;
     if (li_start >= li_end) {
         if (lane_id == 0) {
-            part_m[ml_idx] = -1e30f;
-            part_l[ml_idx] = 0.0f;
+            for (int m = 0; m < M; ++m) {
+                size_t ml_idx = ((size_t)m * 16 + qh) * num_splits + sp;
+                part_m[ml_idx] = -1e30f;
+                part_l[ml_idx] = 0.0f;
+            }
         }
         return;
     }
@@ -122,31 +120,37 @@ __global__ void dflash2_block_gqa_flash_stage1_kernel(
     __shared__ float s_v[TILE_P][D];
 
     const float scale = rsqrtf((float)D);
-    const size_t q_base = ((size_t)m * 16 + qh) * D + lane_id * 4;
-    float q_reg[4];
+    float q_reg[MAX_M][4];
+    float m_max[MAX_M];
+    float l_sum[MAX_M];
+    float acc[MAX_M][4];
     #pragma unroll
-    for (int j = 0; j < 4; ++j) q_reg[j] = __bfloat162float(q[q_base + j]) * scale;
-
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int m = 0; m < MAX_M; ++m) {
+        m_max[m] = -1e30f;
+        l_sum[m] = 0.0f;
+        acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.0f;
+        if (m < M) {
+            const size_t q_base = ((size_t)m * 16 + qh) * D + lane_id * 4;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) q_reg[m][j] = __bfloat162float(q[q_base + j]) * scale;
+        }
+    }
 
     for (int li0 = li_start; li0 < li_end; li0 += TILE_P) {
         int cnt = min(TILE_P, li_end - li0);
-        // Cooperative load of up to 8 KV vectors (256 threads = 2 vectors loaded in parallel? Even cleaner: 2 threads/dim!)
         const int row_t = threadIdx.x >> 5;   // 0..7
         const int col_l = threadIdx.x & 31;   // 0..31 -> 4 dims/thread
         if (row_t < cnt) {
-            int li = li0 + row_t;
+            int p = min_ctx_start + li0 + row_t;
             const __nv_bfloat16* kp;
             const __nv_bfloat16* vp;
-            if (li < ctx_len) {
-                int slot = (ctx_start + li) % window_size;
+            if (p < base_anchor) {
+                int slot = p % window_size;
                 size_t off = (size_t)slot * KV_DIM + kvh * D + col_l * 4;
                 kp = k_ring + off;
                 vp = v_ring + off;
             } else {
-                int t = li - ctx_len;
+                int t = p - base_anchor;
                 size_t off = (size_t)t * KV_DIM + kvh * D + col_l * 4;
                 kp = k_blk + off;
                 vp = v_blk + off;
@@ -167,30 +171,44 @@ __global__ void dflash2_block_gqa_flash_stage1_kernel(
 
         const int db = lane_id * 4;
         for (int t = 0; t < cnt; ++t) {
-            float dot = q_reg[0] * s_k[t][db + 0] + q_reg[1] * s_k[t][db + 1] +
-                        q_reg[2] * s_k[t][db + 2] + q_reg[3] * s_k[t][db + 3];
+            const int p = min_ctx_start + li0 + t;
+            const float k0 = s_k[t][db + 0], k1 = s_k[t][db + 1], k2 = s_k[t][db + 2], k3 = s_k[t][db + 3];
+            const float v0 = s_v[t][db + 0], v1 = s_v[t][db + 1], v2 = s_v[t][db + 2], v3 = s_v[t][db + 3];
+
             #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-            float nm = fmaxf(m_max, dot);
-            float al = expf(m_max - nm);
-            float w = expf(dot - nm);
-            l_sum = l_sum * al + w;
-            acc[0] = acc[0] * al + w * s_v[t][db + 0];
-            acc[1] = acc[1] * al + w * s_v[t][db + 1];
-            acc[2] = acc[2] * al + w * s_v[t][db + 2];
-            acc[3] = acc[3] * al + w * s_v[t][db + 3];
-            m_max = nm;
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m >= M) break;
+                const int my_pos = base_anchor + m;
+                if (p > my_pos || p < my_pos - (window_size - 1)) continue;
+                float dot = q_reg[m][0] * k0 + q_reg[m][1] * k1 + q_reg[m][2] * k2 + q_reg[m][3] * k3;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                float nm = fmaxf(m_max[m], dot);
+                float al = expf(m_max[m] - nm);
+                float w = expf(dot - nm);
+                l_sum[m] = l_sum[m] * al + w;
+                acc[m][0] = acc[m][0] * al + w * v0;
+                acc[m][1] = acc[m][1] * al + w * v1;
+                acc[m][2] = acc[m][2] * al + w * v2;
+                acc[m][3] = acc[m][3] * al + w * v3;
+                m_max[m] = nm;
+            }
         }
         __syncthreads();
     }
 
-    if (lane_id == 0) {
-        part_m[ml_idx] = m_max;
-        part_l[ml_idx] = l_sum;
-    }
-    size_t o_base = ml_idx * D + lane_id * 4;
     #pragma unroll
-    for (int j = 0; j < 4; ++j) part_o[o_base + j] = acc[j];
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m >= M) break;
+        size_t ml_idx = ((size_t)m * 16 + qh) * num_splits + sp;
+        if (lane_id == 0) {
+            part_m[ml_idx] = m_max[m];
+            part_l[ml_idx] = l_sum[m];
+        }
+        size_t o_base = ml_idx * D + lane_id * 4;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) part_o[o_base + j] = acc[m][j];
+    }
 }
 
 __global__ void dflash2_block_gqa_flash_stage2_kernel(
@@ -292,10 +310,11 @@ inline void dflash2_linear(
     __nv_bfloat16* Y,
     int M, int N, int K,
     cudaStream_t stream,
-    bool use_fp8_tc = true)
+    bool use_fp8_tc = true,
+    const FP8PrefillScratch* fp8_scratch = nullptr)
 {
     if (is_fp8) {
-        launch_gemm_fp8_b128(X, wf, Y, M, stream, 1.0f, use_fp8_tc);
+        launch_gemm_fp8_b128(X, wf, Y, M, stream, 1.0f, use_fp8_tc, fp8_scratch);
     } else {
         launch_gemm_bf16(X, wb, Y, M, N, K, stream);
     }
@@ -314,18 +333,19 @@ inline void launch_dflash2_materialize_ctx_kv(
     __nv_bfloat16* sc_v,                  // [n_tok, 256]
     int n_tok, int pos_offset,
     cudaStream_t stream,
-    bool use_fp8_tc = true)
+    bool use_fp8_tc = true,
+    const FP8PrefillScratch* fp8_scratch = nullptr)
 {
     if (n_tok <= 0) return;
     const auto& c = D.cfg;
     const int H = c.hidden_size;
-    detail::dflash2_linear(aux_hidden, D.fc_fp8, D.fc_bf16, D.is_fp8, sc_ctx_h, n_tok, H, c.num_target_layers * H, stream, use_fp8_tc);
+    detail::dflash2_linear(aux_hidden, D.fc_fp8, D.fc_bf16, D.is_fp8, sc_ctx_h, n_tok, H, c.num_target_layers * H, stream, use_fp8_tc, fp8_scratch);
     launch_rmsnorm_1centered(sc_ctx_h, D.hidden_norm, sc_ctx_h, n_tok, H, c.rms_norm_eps, stream);
 
     for (int l = 0; l < c.num_hidden_layers; ++l) {
         const auto& lw = D.layers[l];
-        detail::dflash2_linear(sc_ctx_h, lw.k_proj_fp8, lw.k_proj_bf16, D.is_fp8, sc_k, n_tok, 256, H, stream, use_fp8_tc);
-        detail::dflash2_linear(sc_ctx_h, lw.v_proj_fp8, lw.v_proj_bf16, D.is_fp8, sc_v, n_tok, 256, H, stream, use_fp8_tc);
+        detail::dflash2_linear(sc_ctx_h, lw.k_proj_fp8, lw.k_proj_bf16, D.is_fp8, sc_k, n_tok, 256, H, stream, use_fp8_tc, fp8_scratch);
+        detail::dflash2_linear(sc_ctx_h, lw.v_proj_fp8, lw.v_proj_bf16, D.is_fp8, sc_v, n_tok, 256, H, stream, use_fp8_tc, fp8_scratch);
         launch_rmsnorm_1centered(sc_k, lw.k_norm, sc_k, n_tok * 2, 128, c.rms_norm_eps, stream);
         launch_partial_rope(sc_k, n_tok, 2, 128, 128, pos_offset, c.rope_theta, stream);
         int tot = n_tok * 256;
@@ -394,9 +414,9 @@ inline void launch_dflash2_draft_block(
         launch_partial_rope(sc_k, M,  2, 128, 128, pos_anchor, c.rope_theta, stream, 1, d_pos_ptr);
 
         if (sc_part_m && sc_part_l && sc_part_o) {
-            detail::dflash2_block_gqa_flash_stage1_kernel<<<dim3(2, detail::DF_GQA_SPLITS, M), 256, 0, stream>>>(
+            detail::dflash2_block_gqa_flash_stage1_kernel<<<dim3(2, detail::DF_GQA_SPLITS), 256, 0, stream>>>(
                 sc_q, k_rings[l], v_rings[l], sc_k, sc_v,
-                sc_part_m, sc_part_l, sc_part_o, pos_anchor, d_pos_ptr, c.sliding_window, detail::DF_GQA_SPLITS);
+                sc_part_m, sc_part_l, sc_part_o, pos_anchor, d_pos_ptr, c.sliding_window, detail::DF_GQA_SPLITS, M);
             CHECK_CUDA(cudaGetLastError());
             detail::dflash2_block_gqa_flash_stage2_kernel<<<dim3(16, M), 128, 0, stream>>>(
                 sc_part_m, sc_part_l, sc_part_o, sc_x_conv, detail::DF_GQA_SPLITS);
@@ -434,20 +454,21 @@ inline void launch_dflash2_draft_block(
         prev_sub = sc_x_conv;
     }
 
-    // Final norm(prev_sub, residual) -> copy proposal rows [1..7] to out_pred_h
-    launch_rmsnorm_1centered(prev_sub, D.norm, sc_x, M, H, c.rms_norm_eps, stream, res);
-    CHECK_CUDA(cudaMemcpyAsync(out_pred_h, sc_x + H, (size_t)(M - 1) * H * 2, cudaMemcpyDeviceToDevice, stream));
+    // Final norm(prev_sub, residual) directly on proposal rows [1..7] -> out_pred_h (zero DtoD copy!)
+    launch_rmsnorm_1centered(prev_sub + H, D.norm, out_pred_h, M - 1, H, c.rms_norm_eps, stream, res + H);
 }
 
 // Host-side exact CandidateSelector greedy path walk (tiny: 7 slots x 16 x 16 x 256 = 0.05 ms on CPU!).
 // Reads only 1 + 6*16 + 7*16 = 209 rows from the Host-RAM codebooks (~104 KiB total, zero VRAM!).
+// Optionally outputs `out_conf_7[0..6]`: softmax probability of chosen greedy token among Top-16.
 inline void dflash2_selector_greedy_walk_cpu(
     const DFlash2Weights& D,
     int64_t anchor_id,
     const int32_t* cand_ids,   // [7, 16]
     const float* unary_logits, // [7, 16]
     const float* h_sel_f32,    // [7, 256]
-    int64_t* out_draft_7)      // [7]
+    int64_t* out_draft_7,      // [7]
+    float* out_conf_7 = nullptr)
 {
     constexpr int SLOTS = 7;
     constexpr int K = 16;
@@ -464,6 +485,7 @@ inline void dflash2_selector_greedy_walk_cpu(
         float q[R];
         for (int r = 0; r < R; ++r) q[r] = bf16_bits_to_f32(a_row[r]) * h_row[r];
 
+        float scores[K];
         float best_sc = -1e38f;
         int best_c = 0;
         for (int c = 0; c < K; ++c) {
@@ -472,7 +494,13 @@ inline void dflash2_selector_greedy_walk_cpu(
             float dot = 0.0f;
             for (int r = 0; r < R; ++r) dot += q[r] * bf16_bits_to_f32(b_row[r]);
             float sc = unary_logits[e * K + c] + dot;
+            scores[c] = sc;
             if (sc > best_sc) { best_sc = sc; best_c = c; }
+        }
+        if (out_conf_7) {
+            float sum_e = 0.0f;
+            for (int c = 0; c < K; ++c) sum_e += expf(scores[c] - best_sc);
+            out_conf_7[e] = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
         }
         prev_idx = best_c;
         out_draft_7[e] = (int64_t)cand_ids[e * K + best_c];
@@ -493,7 +521,8 @@ inline void dflash2_selector_sample_walk_cpu(
     int top_k,
     uint64_t& rng_state,
     int64_t* out_draft_7,      // [7]
-    float* out_q_probs)        // [7, 16]
+    float* out_q_probs,        // [7, 16]
+    float* out_conf_7 = nullptr)
 {
     constexpr int SLOTS = 7;
     constexpr int K = 16;
@@ -584,6 +613,7 @@ inline void dflash2_selector_sample_walk_cpu(
         }
         prev_idx = chosen;
         out_draft_7[e] = (int64_t)cand_ids[e * K + chosen];
+        if (out_conf_7) out_conf_7[e] = out_q_probs[e * K + chosen];
     }
 }
 

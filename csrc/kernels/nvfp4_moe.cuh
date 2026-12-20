@@ -148,29 +148,26 @@ __global__ void nvfp4_moe_gate_up_silu_m1_kernel(
 
         const size_t exp_w_off = (size_t)exp_id * (2 * I) * (H >> 1);
         const size_t exp_s_off = (size_t)exp_id * (2 * I) * (H >> 4);
-        const uint64_t* wg_row = reinterpret_cast<const uint64_t*>(W_packed + exp_w_off + (size_t)row_i * (H >> 1));
-        const uint64_t* wu_row = reinterpret_cast<const uint64_t*>(W_packed + exp_w_off + (size_t)(row_i + I) * (H >> 1));
-        const uint8_t*  sg_row = W_scale + exp_s_off + (size_t)row_i * (H >> 4);
-        const uint8_t*  su_row = W_scale + exp_s_off + (size_t)(row_i + I) * (H >> 4);
+        const uint4* wg_v16 = reinterpret_cast<const uint4*>(W_packed + exp_w_off + (size_t)row_i * (H >> 1));
+        const uint4* wu_v16 = reinterpret_cast<const uint4*>(W_packed + exp_w_off + (size_t)(row_i + I) * (H >> 1));
+        const uint16_t* sg_v2 = reinterpret_cast<const uint16_t*>(W_scale + exp_s_off + (size_t)row_i * (H >> 4));
+        const uint16_t* su_v2 = reinterpret_cast<const uint16_t*>(W_scale + exp_s_off + (size_t)(row_i + I) * (H >> 4));
 
         float acc_g = 0.0f, acc_u = 0.0f;
         #pragma unroll
-        for (int b = lane_id; b < (H >> 4); b += 32) {
-            uint64_t wg64, wu64;
-            uint32_t sg_u, su_u;
-            asm volatile("ld.global.L2::cache_hint.u64 %0, [%1], %2;\n" : "=l"(wg64) : "l"(wg_row + b), "l"(evict_pol));
-            asm volatile("ld.global.L2::cache_hint.u64 %0, [%1], %2;\n" : "=l"(wu64) : "l"(wu_row + b), "l"(evict_pol));
-            asm volatile("ld.global.L2::cache_hint.u8  %0, [%1], %2;\n" : "=r"(sg_u) : "l"(sg_row + b), "l"(evict_pol));
-            asm volatile("ld.global.L2::cache_hint.u8  %0, [%1], %2;\n" : "=r"(su_u) : "l"(su_row + b), "l"(evict_pol));
+        for (int b2 = lane_id; b2 < (H >> 5); b2 += 32) {
+            uint4 wg, wu;
+            uint32_t sg16, su16;
+            asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                         : "=r"(wg.x), "=r"(wg.y), "=r"(wg.z), "=r"(wg.w) : "l"(wg_v16 + b2), "l"(evict_pol));
+            asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                         : "=r"(wu.x), "=r"(wu.y), "=r"(wu.z), "=r"(wu.w) : "l"(wu_v16 + b2), "l"(evict_pol));
+            asm volatile("ld.global.L2::cache_hint.u16 %0, [%1], %2;\n" : "=r"(sg16) : "l"(sg_v2 + b2), "l"(evict_pol));
+            asm volatile("ld.global.L2::cache_hint.u16 %0, [%1], %2;\n" : "=r"(su16) : "l"(su_v2 + b2), "l"(evict_pol));
 
-            const float* xb = smem_x + (b << 4);
-            float sg = fp8_e4m3_to_float((uint8_t)sg_u);
-            float su = fp8_e4m3_to_float((uint8_t)su_u);
-
-            auto dot16 = [&](uint64_t w64) -> float {
+            const float* xb = smem_x + (b2 << 5);
+            auto dot16 = [&](uint32_t lo, uint32_t hi, const float* xp) -> float {
                 half2 h[8];
-                uint32_t lo = (uint32_t)(w64 & 0xFFFFFFFFULL);
-                uint32_t hi = (uint32_t)(w64 >> 32);
                 unpack_fp4x4_to_half2x2(lo & 0xFFFFu, h[0], h[1]);
                 unpack_fp4x4_to_half2x2(lo >> 16,     h[2], h[3]);
                 unpack_fp4x4_to_half2x2(hi & 0xFFFFu, h[4], h[5]);
@@ -179,12 +176,14 @@ __global__ void nvfp4_moe_gate_up_silu_m1_kernel(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     float2 f = __half22float2(h[j]);
-                    sum += f.x * xb[j * 2] + f.y * xb[j * 2 + 1];
+                    sum += f.x * xp[j * 2] + f.y * xp[j * 2 + 1];
                 }
                 return sum;
             };
-            acc_g += dot16(wg64) * sg;
-            acc_u += dot16(wu64) * su;
+            acc_g += dot16(wg.x, wg.y, xb)      * fp8_e4m3_to_float((uint8_t)(sg16 & 0xFFu))
+                   + dot16(wg.z, wg.w, xb + 16) * fp8_e4m3_to_float((uint8_t)(sg16 >> 8));
+            acc_u += dot16(wu.x, wu.y, xb)      * fp8_e4m3_to_float((uint8_t)(su16 & 0xFFu))
+                   + dot16(wu.z, wu.w, xb + 16) * fp8_e4m3_to_float((uint8_t)(su16 >> 8));
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -322,8 +321,8 @@ __global__ void build_moe_tasks_kernel(
 }
 
 // Persistent M=2..8 expert-coalesced NVFP4 MoE kernel!
-// Reads EACH unique expert's gate+up (or down) weights ONCE from GDDR6 via L2::evict_first
-// and computes dot products across all M_e (<=8) tokens assigned to that expert in registers!
+// Loads ALL M (<= 8) input tokens into smem_x ONCE per CTA (kills 62 barriers + 31 reloads/CTA/layer!)
+// and uses 16B uint4 + u16 L2::evict_first loads for BOTH M_e == 1 and M_e >= 2!
 __global__ void nvfp4_moe_gate_up_silu_coal_kernel(
     const __nv_bfloat16* __restrict__ X,          // [M, H=2048]
     const uint8_t* __restrict__ W_packed,         // [256, 1024, 1024]
@@ -332,7 +331,8 @@ __global__ void nvfp4_moe_gate_up_silu_coal_kernel(
     const MoEExpertTask* __restrict__ tasks,
     const int32_t* __restrict__ num_tasks_ptr,
     const int32_t* __restrict__ sorted_tok_ids,
-    __nv_bfloat16* __restrict__ inter_out)        // [M * 8, 512] (stored in sorted pair order!)
+    __nv_bfloat16* __restrict__ inter_out,        // [M * 8, 512] (stored in sorted pair order!)
+    int M)
 {
     constexpr int WARPS = 8;
     constexpr int I = 512;
@@ -344,30 +344,22 @@ __global__ void nvfp4_moe_gate_up_silu_coal_kernel(
     uint64_t evict_pol;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
 
+    __shared__ __nv_bfloat16 smem_x[MAX_ME * H]; // 32 KiB BF16: load ALL M tokens ONCE!
+    const int tot_u4 = M * (H >> 3);
+    for (int i = threadIdx.x; i < tot_u4; i += blockDim.x) {
+        reinterpret_cast<uint4*>(smem_x)[i] = reinterpret_cast<const uint4*>(X)[i];
+    }
+    __syncthreads();
+
     const int num_tasks = *num_tasks_ptr;
     const int tiles_per_task = I / WARPS; // 64
     const int total_tiles = num_tasks * tiles_per_task;
-
-    __shared__ __nv_bfloat16 smem_x[MAX_ME * H]; // 32 KiB BF16 (2+ CTAs/SM!)
-    int cached_task = -1;
 
     for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
         const int task_idx = tile / tiles_per_task;
         const int t_row = (tile % tiles_per_task) * WARPS + warp_id;
         const MoEExpertTask task = tasks[task_idx];
-        const int M_e = task.num_tokens; // 1..8 (for M<=8, each expert gets at most M<=8 tokens!)
-
-        if (task_idx != cached_task) {
-            __syncthreads();
-            for (int i = threadIdx.x; i < M_e * (H / 8); i += blockDim.x) {
-                int m = i / (H / 8);
-                int k8 = i % (H / 8);
-                int tok = sorted_tok_ids[task.pair_offset + m];
-                reinterpret_cast<uint4*>(smem_x + m * H)[k8] = reinterpret_cast<const uint4*>(X + (size_t)tok * H)[k8];
-            }
-            __syncthreads();
-            cached_task = task_idx;
-        }
+        const int M_e = task.num_tokens; // 1..8
 
         const int exp_id = task.expert_id;
         const size_t exp_w_off = (size_t)exp_id * (2 * I) * (H >> 1);
@@ -378,7 +370,8 @@ __global__ void nvfp4_moe_gate_up_silu_coal_kernel(
         const uint16_t* su_v2 = reinterpret_cast<const uint16_t*>(W_scale + exp_s_off + (size_t)(t_row + I) * (H >> 4));
 
         if (M_e == 1) {
-            // Zero-spill register-only fast path (~86% of active experts at M=8) with 16B uint4 loads!
+            const int tok0 = sorted_tok_ids[task.pair_offset];
+            const __nv_bfloat16* x_row0 = smem_x + tok0 * H;
             float ag0 = 0.0f, au0 = 0.0f;
             #pragma unroll
             for (int b2 = lane_id; b2 < (H >> 5); b2 += 32) {
@@ -403,7 +396,7 @@ __global__ void nvfp4_moe_gate_up_silu_coal_kernel(
                     for (int j = 0; j < 4; ++j) { float2 wf = __half22float2(h[j + 4]), xf = __bfloat1622float2(p1[j]); s += wf.x * xf.x + wf.y * xf.y; }
                     return s;
                 };
-                const __nv_bfloat16* xbase = smem_x + (b2 << 5);
+                const __nv_bfloat16* xbase = x_row0 + (b2 << 5);
                 ag0 += blk16(wg.x, wg.y, xbase)      * fp8_e4m3_to_float((uint8_t)(sg16 & 0xFFu))
                      + blk16(wg.z, wg.w, xbase + 16) * fp8_e4m3_to_float((uint8_t)(sg16 >> 8));
                 au0 += blk16(wu.x, wu.y, xbase)      * fp8_e4m3_to_float((uint8_t)(su16 & 0xFFu))
@@ -420,64 +413,63 @@ __global__ void nvfp4_moe_gate_up_silu_coal_kernel(
                 inter_out[(size_t)task.pair_offset * I + t_row] = __float2bfloat16(silu_f32(gv) * uv);
             }
         } else {
-            // Fully unrolled MAX_ME compile-time indexing -> 0 bytes local stack frame!
+            int toks[MAX_ME];
+            #pragma unroll
+            for (int m = 0; m < MAX_ME; ++m) {
+                toks[m] = (m < M_e) ? sorted_tok_ids[task.pair_offset + m] : 0;
+            }
             float ag[MAX_ME], au[MAX_ME];
             #pragma unroll
             for (int m = 0; m < MAX_ME; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
 
-            const uint64_t* wg_row = reinterpret_cast<const uint64_t*>(wg_v16);
-            const uint64_t* wu_row = reinterpret_cast<const uint64_t*>(wu_v16);
-            const uint8_t*  sg_row = reinterpret_cast<const uint8_t*>(sg_v2);
-            const uint8_t*  su_row = reinterpret_cast<const uint8_t*>(su_v2);
+            #pragma unroll
+            for (int b2 = lane_id; b2 < (H >> 5); b2 += 32) {
+                uint4 wg, wu; uint32_t sg16, su16;
+                asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                             : "=r"(wg.x), "=r"(wg.y), "=r"(wg.z), "=r"(wg.w) : "l"(wg_v16 + b2), "l"(evict_pol));
+                asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                             : "=r"(wu.x), "=r"(wu.y), "=r"(wu.z), "=r"(wu.w) : "l"(wu_v16 + b2), "l"(evict_pol));
+                asm volatile("ld.global.L2::cache_hint.u16 %0, [%1], %2;\n" : "=r"(sg16) : "l"(sg_v2 + b2), "l"(evict_pol));
+                asm volatile("ld.global.L2::cache_hint.u16 %0, [%1], %2;\n" : "=r"(su16) : "l"(su_v2 + b2), "l"(evict_pol));
 
-            for (int b = lane_id; b < (H >> 4); b += 32) {
-                uint64_t wg64, wu64; uint32_t sg_u, su_u;
-                asm volatile("ld.global.L2::cache_hint.u64 %0, [%1], %2;\n" : "=l"(wg64) : "l"(wg_row + b), "l"(evict_pol));
-                asm volatile("ld.global.L2::cache_hint.u64 %0, [%1], %2;\n" : "=l"(wu64) : "l"(wu_row + b), "l"(evict_pol));
-                asm volatile("ld.global.L2::cache_hint.u8  %0, [%1], %2;\n" : "=r"(sg_u) : "l"(sg_row + b), "l"(evict_pol));
-                asm volatile("ld.global.L2::cache_hint.u8  %0, [%1], %2;\n" : "=r"(su_u) : "l"(su_row + b), "l"(evict_pol));
-
-                half2 hg[8], hu[8];
-                uint32_t lo = (uint32_t)wg64, hi = (uint32_t)(wg64 >> 32);
-                unpack_fp4x4_to_half2x2(lo & 0xFFFFu, hg[0], hg[1]);
-                unpack_fp4x4_to_half2x2(lo >> 16,     hg[2], hg[3]);
-                unpack_fp4x4_to_half2x2(hi & 0xFFFFu, hg[4], hg[5]);
-                unpack_fp4x4_to_half2x2(hi >> 16,     hg[6], hg[7]);
-                lo = (uint32_t)wu64; hi = (uint32_t)(wu64 >> 32);
-                unpack_fp4x4_to_half2x2(lo & 0xFFFFu, hu[0], hu[1]);
-                unpack_fp4x4_to_half2x2(lo >> 16,     hu[2], hu[3]);
-                unpack_fp4x4_to_half2x2(hi & 0xFFFFu, hu[4], hu[5]);
-                unpack_fp4x4_to_half2x2(hi >> 16,     hu[6], hu[7]);
-                float sg = fp8_e4m3_to_float((uint8_t)sg_u);
-                float su = fp8_e4m3_to_float((uint8_t)su_u);
-                float2 fg[8], fu[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) { fg[j] = __half22float2(hg[j]); fu[j] = __half22float2(hu[j]); }
-
-                const int kb = b << 4;
-                #pragma unroll
-                for (int m = 0; m < MAX_ME; ++m) {
-                    if (m >= M_e) break;
-                    const uint4 x0 = *reinterpret_cast<const uint4*>(smem_x + m * H + kb);
-                    const uint4 x1 = *reinterpret_cast<const uint4*>(smem_x + m * H + kb + 8);
-                    const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-                    const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-                    float bg = 0.0f, bu = 0.0f;
+                auto accum_half = [&](uint32_t wg_lo, uint32_t wg_hi, uint32_t wu_lo, uint32_t wu_hi,
+                                      float sg, float su, int kb) {
+                    half2 hg[8], hu[8];
+                    unpack_fp4x4_to_half2x2(wg_lo & 0xFFFFu, hg[0], hg[1]); unpack_fp4x4_to_half2x2(wg_lo >> 16, hg[2], hg[3]);
+                    unpack_fp4x4_to_half2x2(wg_hi & 0xFFFFu, hg[4], hg[5]); unpack_fp4x4_to_half2x2(wg_hi >> 16, hg[6], hg[7]);
+                    unpack_fp4x4_to_half2x2(wu_lo & 0xFFFFu, hu[0], hu[1]); unpack_fp4x4_to_half2x2(wu_lo >> 16, hu[2], hu[3]);
+                    unpack_fp4x4_to_half2x2(wu_hi & 0xFFFFu, hu[4], hu[5]); unpack_fp4x4_to_half2x2(wu_hi >> 16, hu[6], hu[7]);
+                    float2 fg[8], fu[8];
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        float2 xf = __bfloat1622float2(xp0[j]);
-                        bg += fg[j].x * xf.x + fg[j].y * xf.y;
-                        bu += fu[j].x * xf.x + fu[j].y * xf.y;
-                    }
+                    for (int j = 0; j < 8; ++j) { fg[j] = __half22float2(hg[j]); fu[j] = __half22float2(hu[j]); }
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        float2 xf = __bfloat1622float2(xp1[j]);
-                        bg += fg[j + 4].x * xf.x + fg[j + 4].y * xf.y;
-                        bu += fu[j + 4].x * xf.x + fu[j + 4].y * xf.y;
+                    for (int m = 0; m < MAX_ME; ++m) {
+                        if (m >= M_e) break;
+                        const __nv_bfloat16* xp = smem_x + toks[m] * H + kb;
+                        uint4 x0 = *reinterpret_cast<const uint4*>(xp);
+                        uint4 x1 = *reinterpret_cast<const uint4*>(xp + 8);
+                        const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                        const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                        float bg = 0.0f, bu = 0.0f;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            float2 xf = __bfloat1622float2(xp0[j]);
+                            bg += fg[j].x * xf.x + fg[j].y * xf.y;
+                            bu += fu[j].x * xf.x + fu[j].y * xf.y;
+                        }
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            float2 xf = __bfloat1622float2(xp1[j]);
+                            bg += fg[j + 4].x * xf.x + fg[j + 4].y * xf.y;
+                            bu += fu[j + 4].x * xf.x + fu[j + 4].y * xf.y;
+                        }
+                        ag[m] += bg * sg;
+                        au[m] += bu * su;
                     }
-                    ag[m] += bg * sg;
-                    au[m] += bu * su;
-                }
+                };
+                const int kb = b2 << 5;
+                accum_half(wg.x, wg.y, wu.x, wu.y, fp8_e4m3_to_float((uint8_t)(sg16 & 0xFFu)), fp8_e4m3_to_float((uint8_t)(su16 & 0xFFu)), kb);
+                accum_half(wg.z, wg.w, wu.z, wu.w, fp8_e4m3_to_float((uint8_t)(sg16 >> 8)),    fp8_e4m3_to_float((uint8_t)(su16 >> 8)),    kb + 16);
             }
 
             float s2g = W_scale2[exp_id * 2 + 0];
@@ -636,16 +628,22 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
     const int total_tiles = num_tasks * n_tiles;
     const int k_tiles = K / K_TILE;
 
+    uint64_t evict_pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+
     auto load_x_tile = [&](int buf, const MoEExpertTask& task, int k0) {
         const int M_e = task.num_tokens;
-        const int total_u4 = M_e * (K_TILE / 8); // 16 u4 per row
+        const int total_u4 = MT * (K_TILE / 8); // zero-pad rows >= M_e to eliminate inner-loop branches!
         for (int idx = threadIdx.x; idx < total_u4; idx += 128) {
             int m = idx >> 4;
             int c8 = (idx & 15) << 3;
-            int src_row = APPLY_ROUTING_WEIGHT ? (task.pair_offset + m)
-                                               : sorted_tok_ids[task.pair_offset + m];
-            *reinterpret_cast<uint4*>(smem_x[buf] + m * K_STRIDE + c8) =
-                *reinterpret_cast<const uint4*>(X + (size_t)src_row * K + k0 + c8);
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (m < M_e) {
+                int src_row = APPLY_ROUTING_WEIGHT ? (task.pair_offset + m)
+                                                   : sorted_tok_ids[task.pair_offset + m];
+                v = *reinterpret_cast<const uint4*>(X + (size_t)src_row * K + k0 + c8);
+            }
+            *reinterpret_cast<uint4*>(smem_x[buf] + m * K_STRIDE + c8) = v;
         }
     };
 
@@ -691,7 +689,9 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
             for (int st = 0; st < N_SUB; ++st) {
                 const uint8_t* wp = (st == 0) ? wp0 : wp1;
                 const uint8_t* sp = (st == 0) ? sp0 : sp1;
-                w_vec[st] = *reinterpret_cast<const uint4*>(wp + w_off + tid * 16);
+                asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                             : "=r"(w_vec[st].x), "=r"(w_vec[st].y), "=r"(w_vec[st].z), "=r"(w_vec[st].w)
+                             : "l"(reinterpret_cast<const uint4*>(wp + w_off + tid * 16)), "l"(evict_pol));
                 s_lo[st] = *reinterpret_cast<const uint32_t*>(sp + s_off);
                 s_hi[st] = *reinterpret_cast<const uint32_t*>(sp + s_off + 4);
             }
@@ -706,14 +706,10 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
                 for (int ms = 0; ms < MS; ++ms) {
                     const int ml = ms * 16 + group_id;
                     const int mh = ml + 8;
-                    if (ml < M_e) {
-                        const uint32_t* xm0 = reinterpret_cast<const uint32_t*>(smem_x[cur] + ml * K_STRIDE + k_smem);
-                        a[ms][0] = xm0[tid]; a[ms][2] = xm0[tid + 4];
-                    } else { a[ms][0] = a[ms][2] = 0; }
-                    if (mh < M_e) {
-                        const uint32_t* xm1 = reinterpret_cast<const uint32_t*>(smem_x[cur] + mh * K_STRIDE + k_smem);
-                        a[ms][1] = xm1[tid]; a[ms][3] = xm1[tid + 4];
-                    } else { a[ms][1] = a[ms][3] = 0; }
+                    const uint32_t* xm0 = reinterpret_cast<const uint32_t*>(smem_x[cur] + ml * K_STRIDE + k_smem);
+                    const uint32_t* xm1 = reinterpret_cast<const uint32_t*>(smem_x[cur] + mh * K_STRIDE + k_smem);
+                    a[ms][0] = xm0[tid]; a[ms][2] = xm0[tid + 4];
+                    a[ms][1] = xm1[tid]; a[ms][3] = xm1[tid + 4];
                 }
                 #pragma unroll
                 for (int st = 0; st < N_SUB; ++st) {
@@ -777,20 +773,33 @@ __global__ void nvfp4_mma_moe_prefill_kernel(
     }
 }
 
+// Vectorized (uint4 = 8 BF16s/thread) SiLU(gate) * up activation for prefill
 __global__ void moe_gate_up_act_prefill_kernel(
     const __nv_bfloat16* __restrict__ gate_up,
     __nv_bfloat16* __restrict__ inter,
     int num_pairs, int I)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_pairs * I) return;
-    int p = idx / I;
-    int i = idx % I;
-    float g = __bfloat162float(gate_up[(size_t)p * (2 * I) + i]);
-    float u = __bfloat162float(gate_up[(size_t)p * (2 * I) + I + i]);
-    inter[idx] = __float2bfloat16(silu_f32(g) * u);
+    const int idx8 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i8 = I >> 3;
+    if (idx8 >= num_pairs * i8) return;
+    const int p = idx8 / i8;
+    const int c8 = idx8 % i8;
+    uint4 gv = reinterpret_cast<const uint4*>(gate_up)[(size_t)p * (2 * i8) + c8];
+    uint4 uv = reinterpret_cast<const uint4*>(gate_up)[(size_t)p * (2 * i8) + i8 + c8];
+    const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+    const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+    uint4 ov;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 gf = __bfloat1622float2(gp[j]);
+        float2 uf = __bfloat1622float2(up[j]);
+        op[j] = __floats2bfloat162_rn(silu_f32(gf.x) * uf.x, silu_f32(gf.y) * uf.y);
+    }
+    reinterpret_cast<uint4*>(inter)[idx8] = ov;
 }
 
+// Vectorized (uint4 = 8 BF16s/thread) 8-expert + gated shared expert reduction
 __global__ void moe_reduce_prefill_kernel(
     const __nv_bfloat16* __restrict__ pair_down,
     const __nv_bfloat16* __restrict__ shared_out,
@@ -798,15 +807,40 @@ __global__ void moe_reduce_prefill_kernel(
     __nv_bfloat16* __restrict__ out,
     int M, int H)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= M * H) return;
-    int m = idx / H;
-    int h = idx % H;
-    float sum = 0.0f;
+    const int idx8 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int h8 = H >> 3;
+    if (idx8 >= M * h8) return;
+    const int m = idx8 / h8;
+    const int c8 = idx8 % h8;
+    const float sg = sigmoid_f32(shared_gate_logit[m]);
+
+    uint4 shv = reinterpret_cast<const uint4*>(shared_out)[idx8];
+    const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
+    float acc[8];
     #pragma unroll
-    for (int k = 0; k < 8; ++k) sum += __bfloat162float(pair_down[((size_t)m * 8 + k) * H + h]);
-    sum += sigmoid_f32(shared_gate_logit[m]) * __bfloat162float(shared_out[idx]);
-    out[idx] = __float2bfloat16(sum);
+    for (int j = 0; j < 4; ++j) {
+        float2 sf = __bfloat1622float2(shp[j]);
+        acc[j * 2 + 0] = sg * sf.x;
+        acc[j * 2 + 1] = sg * sf.y;
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint4 pv = reinterpret_cast<const uint4*>(pair_down)[((size_t)m * 8 + k) * h8 + c8];
+        const __nv_bfloat162* pp = reinterpret_cast<const __nv_bfloat162*>(&pv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 pf = __bfloat1622float2(pp[j]);
+            acc[j * 2 + 0] += pf.x;
+            acc[j * 2 + 1] += pf.y;
+        }
+    }
+    uint4 ov;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        op[j] = __floats2bfloat162_rn(acc[j * 2 + 0], acc[j * 2 + 1]);
+    }
+    reinterpret_cast<uint4*>(out)[idx8] = ov;
 }
 
 } // namespace detail
@@ -836,17 +870,18 @@ inline void launch_moe_layer(
     int32_t* scratch_num_tasks,
     int M, bool norm_topk_prob,
     cudaStream_t stream,
-    bool use_fp8_tc = true)
+    bool use_fp8_tc = true,
+    const FP8PrefillScratch* fp8_scratch = nullptr)
 {
     // 1. Shared expert + scalar gate logit
     launch_gemm_bf16_f32out(x, w.shared_gate_w, scratch_shared_gate_logit, M, 1, 2048, stream);
-    launch_gemm_fp8_b128(x, w.shared_gate, scratch_shared_g, M, stream, 1.0f, use_fp8_tc);
-    launch_gemm_fp8_b128(x, w.shared_up,   scratch_shared_u, M, stream, 1.0f, use_fp8_tc);
+    launch_gemm_fp8_b128(x, w.shared_gate, scratch_shared_g, M, stream, 1.0f, use_fp8_tc, fp8_scratch);
+    launch_gemm_fp8_b128(x, w.shared_up,   scratch_shared_u, M, stream, 1.0f, use_fp8_tc, fp8_scratch);
     int n_sh = M * 512;
     detail::silu_mul_bf16_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(
         scratch_shared_g, scratch_shared_u, scratch_shared_g, n_sh);
     CHECK_CUDA(cudaGetLastError());
-    launch_gemm_fp8_b128(scratch_shared_g, w.shared_down, scratch_shared_out, M, stream, 1.0f, use_fp8_tc);
+    launch_gemm_fp8_b128(scratch_shared_g, w.shared_down, scratch_shared_out, M, stream, 1.0f, use_fp8_tc, fp8_scratch);
 
     // 2. Router logits + Softmax Top-8
     launch_gemm_bf16_f32out(x, w.router_w, scratch_router_logits, M, 256, 2048, stream);
@@ -875,7 +910,7 @@ inline void launch_moe_layer(
 
         detail::nvfp4_moe_gate_up_silu_coal_kernel<<<L4_SM_COUNT * 2, 256, 0, stream>>>(
             x, w.experts.gate_up_w, w.experts.gate_up_s, w.experts.gate_up_s2,
-            scratch_tasks, scratch_num_tasks, scratch_sorted_toks, scratch_pair_inter);
+            scratch_tasks, scratch_num_tasks, scratch_sorted_toks, scratch_pair_inter, M);
         CHECK_CUDA(cudaGetLastError());
 
         // Half-warp uint4 L2::evict_first down_coal (174 CTAs = 3x58 SMs): 233.6 GB/s (-0.54 ms vs MMA)!
@@ -885,37 +920,37 @@ inline void launch_moe_layer(
             scratch_pair_down);
         CHECK_CUDA(cudaGetLastError());
 
-        int n_out = M * 2048;
-        detail::moe_reduce_prefill_kernel<<<(n_out + 255) / 256, 256, 0, stream>>>(
+        int n_out8 = M * (2048 >> 3);
+        detail::moe_reduce_prefill_kernel<<<(n_out8 + 255) / 256, 256, 0, stream>>>(
             scratch_pair_down, scratch_shared_out, scratch_shared_gate_logit, out, M, 2048);
         CHECK_CUDA(cudaGetLastError());
     } else {
-        // Prefill: double-buffered MT=32 K_TILE=128 SMEM (17 KiB!) Tensor Core mma.sync.m16n8k16!
+        // Prefill: double-buffered MT=32 K_TILE=128 SMEM (17 KiB -> 4 CTAs/SM = 232 CTAs!)
         detail::build_moe_tasks_kernel<<<1, 256, 0, stream>>>(
             scratch_topk_ids, scratch_topk_weights,
             scratch_tasks, scratch_sorted_toks, scratch_sorted_pairs, scratch_sorted_weights,
             scratch_num_tasks, M, 32);
         CHECK_CUDA(cudaGetLastError());
 
-        detail::nvfp4_mma_moe_prefill_kernel<true, false><<<L4_SM_COUNT * 2, 128, 0, stream>>>(
+        detail::nvfp4_mma_moe_prefill_kernel<true, false><<<L4_SM_COUNT * 4, 128, 0, stream>>>(
             x, w.experts.gate_up_w, w.experts.gate_up_s, w.experts.gate_up_s2,
             scratch_tasks, scratch_num_tasks, scratch_sorted_toks, scratch_sorted_pairs, scratch_sorted_weights,
             scratch_pair_gu, 1024, 2048);
         CHECK_CUDA(cudaGetLastError());
 
-        int n_act = M * 8 * 512;
-        detail::moe_gate_up_act_prefill_kernel<<<(n_act + 255) / 256, 256, 0, stream>>>(
+        int n_act8 = M * 8 * (512 >> 3);
+        detail::moe_gate_up_act_prefill_kernel<<<(n_act8 + 255) / 256, 256, 0, stream>>>(
             scratch_pair_gu, scratch_pair_inter, M * 8, 512);
         CHECK_CUDA(cudaGetLastError());
 
-        detail::nvfp4_mma_moe_prefill_kernel<false, true><<<L4_SM_COUNT * 2, 128, 0, stream>>>(
+        detail::nvfp4_mma_moe_prefill_kernel<false, true><<<L4_SM_COUNT * 4, 128, 0, stream>>>(
             scratch_pair_inter, w.experts.down_w, w.experts.down_s, w.experts.down_s2,
             scratch_tasks, scratch_num_tasks, scratch_sorted_toks, scratch_sorted_pairs, scratch_sorted_weights,
             scratch_pair_down, 2048, 512);
         CHECK_CUDA(cudaGetLastError());
 
-        int n_out = M * 2048;
-        detail::moe_reduce_prefill_kernel<<<(n_out + 255) / 256, 256, 0, stream>>>(
+        int n_out8 = M * (2048 >> 3);
+        detail::moe_reduce_prefill_kernel<<<(n_out8 + 255) / 256, 256, 0, stream>>>(
             scratch_pair_down, scratch_shared_out, scratch_shared_gate_logit, out, M, 2048);
         CHECK_CUDA(cudaGetLastError());
     }

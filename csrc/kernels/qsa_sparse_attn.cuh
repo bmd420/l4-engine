@@ -789,6 +789,7 @@ struct QSAKVBuffers {
     int32_t* d_map_groups = nullptr;        // Device [8 * 512]
     int32_t* h_cold_seen = nullptr;         // Host [max_seq / 4], initialized to -1
     int32_t* h_cold_list = nullptr;         // Host [max_cold_groups]
+    int high_water_g = -1;                  // Monotonic max group ever written to hot_ring (P0-1 fix)
 };
 
 // Mirror completed 4-token groups in [pos_start .. pos_start + n_tokens - 1] from Tier-1 VRAM ring
@@ -841,12 +842,13 @@ inline void launch_qsa_layer(
     bool use_fp8_tc = true,
     const int32_t* d_pos_ptr = nullptr,
     bool verify_readonly = false,
-    __nv_bfloat16* save_idx_k_raw = nullptr)
+    __nv_bfloat16* save_idx_k_raw = nullptr,
+    const FP8PrefillScratch* fp8_scratch = nullptr)
 {
     // 1. Q/gate, K, V projections
-    launch_gemm_fp8_b128(x, w.q_proj, scratch_qproj, M, stream, 1.0f, use_fp8_tc);
-    launch_gemm_fp8_b128(x, w.k_proj, scratch_k_tmp, M, stream, 1.0f, use_fp8_tc);
-    launch_gemm_fp8_b128(x, w.v_proj, scratch_v_tmp, M, stream, 1.0f, use_fp8_tc);
+    launch_gemm_fp8_b128(x, w.q_proj, scratch_qproj, M, stream, 1.0f, use_fp8_tc, fp8_scratch);
+    launch_gemm_fp8_b128(x, w.k_proj, scratch_k_tmp, M, stream, 1.0f, use_fp8_tc, fp8_scratch);
+    launch_gemm_fp8_b128(x, w.v_proj, scratch_v_tmp, M, stream, 1.0f, use_fp8_tc, fp8_scratch);
 
     // 2. Split Q and gate, apply q_norm/k_norm (1+w), apply partial RoPE
     int n_q = M * 16 * 256;
@@ -914,7 +916,7 @@ inline void launch_qsa_layer(
 
     // 4. FlashDecoding Split-K GQA Sparse Attention + Fused Sigmoid Output Gate -> o_proj
     if (kv.is_paged) {
-        const int max_written_g = (pos_offset + M - 1) >> 2;
+        const int max_written_g = std::max(kv.high_water_g, (pos_offset + M - 1) >> 2);
         const bool need_cold_spill = (d_pos_ptr == nullptr) && (kv.host_backing != nullptr) && (max_written_g >= kv.hot_groups);
         if (!need_cold_spill) {
             // 100% Tier-1 VRAM hot ring -> ZERO host sync, 100% CUDA Graph safe!
@@ -1009,7 +1011,7 @@ inline void launch_qsa_layer(
         }
     }
 
-    launch_gemm_fp8_b128(scratch_qproj, w.o_proj, out, M, stream, 1.0f, use_fp8_tc);
+    launch_gemm_fp8_b128(scratch_qproj, w.o_proj, out, M, stream, 1.0f, use_fp8_tc, fp8_scratch);
 }
 
 inline void launch_qsa_idx_tail_commit_batch(

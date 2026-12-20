@@ -14,6 +14,7 @@ namespace l4 {
 namespace detail {
 
 // Fast decode / speculative-verify GEMV for M in 1..8. Assumes K % 128 == 0.
+// M=1 uses L2::evict_first on W and caches X in SMEM when K <= 4096 (<= 8 KiB SMEM).
 template <int MAX_M>
 __global__ void fp8_b128_gemv_kernel(
     const __nv_bfloat16* __restrict__ X,     // [M, K]
@@ -26,6 +27,19 @@ __global__ void fp8_b128_gemv_kernel(
     const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     const int row = blockIdx.x * WARPS + warp_id;
+
+    uint64_t evict_pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+
+    extern __shared__ __nv_bfloat16 smem_x[];
+    const bool use_smem_x = (MAX_M == 1) && (K <= 4096);
+    if (use_smem_x) {
+        const int k_u4 = K >> 3;
+        for (int i = threadIdx.x; i < k_u4; i += blockDim.x) {
+            reinterpret_cast<uint4*>(smem_x)[i] = reinterpret_cast<const uint4*>(X)[i];
+        }
+        __syncthreads();
+    }
     if (row >= N) return;
 
     const int n_blk = row >> 7;
@@ -40,7 +54,10 @@ __global__ void fp8_b128_gemv_kernel(
     const int k_vec16 = K >> 4; // 16 FP8 bytes = 1 uint4; 8 lanes = 128 elems = 1 scale block!
     for (int k16 = lane_id; k16 < k_vec16; k16 += 32) {
         const float sc = s_row[k16 >> 3];
-        const uint4 wq = w_v16[k16];
+        uint4 wq;
+        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                     : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
+                     : "l"(w_v16 + k16), "l"(evict_pol));
         const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
 
         float2 wf[8];
@@ -52,7 +69,9 @@ __global__ void fp8_b128_gemv_kernel(
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m >= M) break;
-            const uint4* x_ptr = reinterpret_cast<const uint4*>(X + (size_t)m * K + (k16 << 4));
+            const __nv_bfloat16* x_src = (use_smem_x && m == 0) ? (smem_x + (k16 << 4))
+                                                                : (X + (size_t)m * K + (k16 << 4));
+            const uint4* x_ptr = reinterpret_cast<const uint4*>(x_src);
             uint4 x0 = x_ptr[0];
             uint4 x1 = x_ptr[1];
             const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
@@ -269,7 +288,12 @@ __global__ void fp8_b128_gemv_k256_kernel(
     if (row >= N) return;
 
     const float sc = scale_inv[(size_t)(row >> 7) * 2 + (lane16 >> 3)];
-    const uint4 wq = reinterpret_cast<const uint4*>(W + (size_t)row * 256)[lane16];
+    uint64_t evict_pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+    uint4 wq;
+    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                 : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
+                 : "l"(reinterpret_cast<const uint4*>(W + (size_t)row * 256) + lane16), "l"(evict_pol));
     const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
 
     float2 wf[8];
@@ -299,6 +323,122 @@ __global__ void fp8_b128_gemv_k256_kernel(
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off, 16);
         if (lane16 == 0) Y[(size_t)m * N + row] = __float2bfloat16(dot * scale_out);
+    }
+}
+
+// Swapped Register-Direct Tensor Core GEMM for M in 2..8: computes Y^T = W(m16) @ X^T(n8)
+// using sm_89 mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 (120 TFLOPS FP16->FP32!).
+//   - Zero SMEM for W: 16 rows of W loaded directly from GDDR6 via uint4 L2::evict_first into regs!
+//   - Exact n=8 utilization for M <= 8 tokens, tiled in BK=128 (2 KiB SMEM -> 8+ CTAs/SM!).
+//   - Contiguous K-permutation: 100% coalesced W loads, zero warp shuffles, 1-op fp8x2->half2 unpack.
+//   - Requires N % 16 == 0, K % 128 == 0.
+__global__ void fp8_b128_swapped_tc_m8_kernel(
+    const __nv_bfloat16* __restrict__ X,     // [M, K]
+    const uint8_t* __restrict__ W,           // [N, K] F8_E4M3
+    const float* __restrict__ scale_inv,     // [N/128, K/128]
+    __nv_bfloat16* __restrict__ Y,           // [M, N]
+    int M, int N, int K, float scale_out)
+{
+    constexpr int WARPS = 4; // 128 threads -> 64 rows of W per CTA tile
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int g = lane_id >> 2; // 0..7 (row offset within 8, and token m for B)
+    const int t = lane_id & 3;  // 0..3 (quarter-64 chunk within BK=128)
+
+    uint64_t evict_pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+
+    __shared__ half smem_x[8][128]; // 2 KiB static SMEM!
+
+    const int k_blks = K >> 7;
+    const int total_tiles = (N + 63) >> 6;
+
+    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int row0 = tile * 64 + warp_id * 16;
+        const bool warp_active = (row0 < N);
+        const int r0 = row0 + g;
+        const int r1 = r0 + 8;
+        const float* s_row = warp_active ? (scale_inv + (size_t)(row0 >> 7) * k_blks) : nullptr;
+
+        float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+
+        for (int kb = 0; kb < k_blks; ++kb) {
+            const int k_base = kb << 7;
+            // All 128 threads load X[0..M-1, k_base..k_base+127] into half smem_x[8][128]
+            // 8 * 128 = 1024 halfs -> 128 threads x 8 halfs each (1 uint4 of BF16 per thread!)
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) {
+                    const __nv_bfloat16 v = X[(size_t)m * K + k_base + tid];
+                    float fv = __bfloat162float(v);
+                    fv = fminf(fmaxf(fv, -65504.0f), 65504.0f);
+                    smem_x[m][tid] = __float2half(fv);
+                } else {
+                    smem_x[m][tid] = __float2half(0.0f);
+                }
+            }
+            __syncthreads();
+
+            if (warp_active) {
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                const uint4* w0_base = reinterpret_cast<const uint4*>(W + (size_t)r0 * K + k_base);
+                const uint4* w1_base = reinterpret_cast<const uint4*>(W + (size_t)r1 * K + k_base);
+
+                #pragma unroll
+                for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                    const int u4_idx = half_idx * 4 + t; // 0..7 -> 16 bytes each = 128 bytes!
+                    uint4 wq0, wq1;
+                    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                                 : "=r"(wq0.x), "=r"(wq0.y), "=r"(wq0.z), "=r"(wq0.w)
+                                 : "l"(w0_base + u4_idx), "l"(evict_pol));
+                    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                                 : "=r"(wq1.x), "=r"(wq1.y), "=r"(wq1.z), "=r"(wq1.w)
+                                 : "l"(w1_base + u4_idx), "l"(evict_pol));
+                    const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&wq0);
+                    const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&wq1);
+                    const uint32_t* xb = reinterpret_cast<const uint32_t*>(&smem_x[g][u4_idx << 4]);
+
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        half2 h_a0 = fp8x2_e4m3_to_half2(p0[s * 2 + 0]);
+                        half2 h_a2 = fp8x2_e4m3_to_half2(p0[s * 2 + 1]);
+                        half2 h_a1 = fp8x2_e4m3_to_half2(p1[s * 2 + 0]);
+                        half2 h_a3 = fp8x2_e4m3_to_half2(p1[s * 2 + 1]);
+                        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&h_a0);
+                        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h_a1);
+                        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h_a2);
+                        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h_a3);
+                        uint32_t b0 = xb[s * 2 + 0];
+                        uint32_t b1 = xb[s * 2 + 1];
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    }
+                }
+                const float sc = s_row[kb];
+                tot0 += c0 * sc;
+                tot1 += c1 * sc;
+                tot2 += c2 * sc;
+                tot3 += c3 * sc;
+            }
+            __syncthreads();
+        }
+
+        if (warp_active) {
+            const int m0 = t * 2;
+            const int m1 = m0 + 1;
+            if (m0 < M) {
+                Y[(size_t)m0 * N + r0] = __float2bfloat16(tot0 * scale_out);
+                Y[(size_t)m0 * N + r1] = __float2bfloat16(tot2 * scale_out);
+            }
+            if (m1 < M) {
+                Y[(size_t)m1 * N + r0] = __float2bfloat16(tot1 * scale_out);
+                Y[(size_t)m1 * N + r1] = __float2bfloat16(tot3 * scale_out);
+            }
+        }
     }
 }
 
@@ -776,7 +916,9 @@ __global__ void fp8_reduce_splitk_bf16_kernel(
     Y[i] = __float2bfloat16(acc);
 }
 
-// Optional static slab scratch for pre-quantized FP8 TC prefill (set once in Qwen4Runner::load()).
+} // namespace detail
+
+// Runner-owned static slab scratch for pre-quantized FP8 TC prefill (no process-global singleton).
 struct FP8PrefillScratch {
     uint8_t* xq = nullptr;
     float* sx = nullptr;
@@ -786,24 +928,6 @@ struct FP8PrefillScratch {
     size_t splitk_cap = 0;
 };
 
-inline FP8PrefillScratch& fp8_prefill_scratch() {
-    static FP8PrefillScratch s;
-    return s;
-}
-
-inline void set_fp8_prefill_scratch(
-    uint8_t* xq, size_t xq_cap,
-    float* sx, size_t sx_cap,
-    float* splitk, size_t splitk_cap)
-{
-    auto& s = fp8_prefill_scratch();
-    s.xq = xq; s.xq_cap = xq_cap;
-    s.sx = sx; s.sx_cap = sx_cap;
-    s.splitk = splitk; s.splitk_cap = splitk_cap;
-}
-
-} // namespace detail
-
 inline void launch_gemm_fp8_b128(
     const __nv_bfloat16* X,
     const FP8Block128Weight& W,
@@ -811,10 +935,15 @@ inline void launch_gemm_fp8_b128(
     int M,
     cudaStream_t stream,
     float scale_out = 1.0f,
-    bool use_fp8_tc = true)
+    bool use_fp8_tc = true,
+    const FP8PrefillScratch* scratch = nullptr)
 {
     if (M <= 8) {
-        if (W.K == 256) {
+        if (M >= 2 && (W.N % 16 == 0) && (W.K % 128 == 0) && W.N >= 256 && W.K >= 256) {
+            int grid = std::min((W.N + 63) / 64, L4_SM_COUNT * 4);
+            detail::fp8_b128_swapped_tc_m8_kernel<<<grid, 128, 0, stream>>>(
+                X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
+        } else if (W.K == 256) {
             int blocks = (W.N + 15) / 16;
             if (M == 1) detail::fp8_b128_gemv_k256_kernel<1><<<blocks, 256, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, scale_out);
             else if (M <= 4) detail::fp8_b128_gemv_k256_kernel<4><<<blocks, 256, 0, stream>>>(X, W.w, W.scale_inv, Y, M, W.N, scale_out);
@@ -831,7 +960,8 @@ inline void launch_gemm_fp8_b128(
         } else {
             int blocks = (W.N + 7) / 8;
             if (M == 1) {
-                detail::fp8_b128_gemv_kernel<1><<<blocks, 256, 0, stream>>>(
+                size_t smem = (W.K <= 4096) ? ((size_t)W.K * sizeof(__nv_bfloat16)) : 0;
+                detail::fp8_b128_gemv_kernel<1><<<blocks, 256, smem, stream>>>(
                     X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);
             } else if (M <= 4) {
                 detail::fp8_b128_gemv_kernel<4><<<blocks, 256, 0, stream>>>(
@@ -842,28 +972,28 @@ inline void launch_gemm_fp8_b128(
             }
         }
     } else {
-        auto& sc = detail::fp8_prefill_scratch();
         const size_t need_xq = (size_t)M * W.K;
         const size_t need_sx = (size_t)M * (W.K >> 7);
-        if (use_fp8_tc && (W.K % 128 == 0) && sc.xq && sc.sx && need_xq <= sc.xq_cap && need_sx <= sc.sx_cap) {
-            detail::fp8_quant_x_b128_kernel<<<dim3(W.K >> 7, M), 32, 0, stream>>>(X, sc.xq, sc.sx, M, W.K);
+        if (use_fp8_tc && (W.K % 128 == 0) && scratch && scratch->xq && scratch->sx &&
+            need_xq <= scratch->xq_cap && need_sx <= scratch->sx_cap) {
+            detail::fp8_quant_x_b128_kernel<<<dim3(W.K >> 7, M), 32, 0, stream>>>(X, scratch->xq, scratch->sx, M, W.K);
             CHECK_CUDA(cudaGetLastError());
             const int gn = (W.N + 63) / 64;
             const int gm = (M + 63) / 64;
             const size_t mn = (size_t)M * W.N;
-            if (W.N <= 512 && W.K >= 8192 && sc.splitk && (mn * 8) <= sc.splitk_cap) {
+            if (W.N <= 512 && W.K >= 8192 && scratch->splitk && (mn * 8) <= scratch->splitk_cap) {
                 detail::fp8_b128_pq_mma_64x64_kernel<8><<<dim3(gn, gm, 8), 128, 0, stream>>>(
-                    sc.xq, sc.sx, W.w, W.scale_inv, Y, sc.splitk, M, W.N, W.K, scale_out);
+                    scratch->xq, scratch->sx, W.w, W.scale_inv, Y, scratch->splitk, M, W.N, W.K, scale_out);
                 CHECK_CUDA(cudaGetLastError());
-                detail::fp8_reduce_splitk_bf16_kernel<8><<<(int)((mn + 255) / 256), 256, 0, stream>>>(sc.splitk, Y, (int)mn);
-            } else if (W.N <= 512 && W.K >= 2048 && sc.splitk && (mn * 4) <= sc.splitk_cap) {
+                detail::fp8_reduce_splitk_bf16_kernel<8><<<(int)((mn + 255) / 256), 256, 0, stream>>>(scratch->splitk, Y, (int)mn);
+            } else if (W.N <= 512 && W.K >= 2048 && scratch->splitk && (mn * 4) <= scratch->splitk_cap) {
                 detail::fp8_b128_pq_mma_64x64_kernel<4><<<dim3(gn, gm, 4), 128, 0, stream>>>(
-                    sc.xq, sc.sx, W.w, W.scale_inv, Y, sc.splitk, M, W.N, W.K, scale_out);
+                    scratch->xq, scratch->sx, W.w, W.scale_inv, Y, scratch->splitk, M, W.N, W.K, scale_out);
                 CHECK_CUDA(cudaGetLastError());
-                detail::fp8_reduce_splitk_bf16_kernel<4><<<(int)((mn + 255) / 256), 256, 0, stream>>>(sc.splitk, Y, (int)mn);
+                detail::fp8_reduce_splitk_bf16_kernel<4><<<(int)((mn + 255) / 256), 256, 0, stream>>>(scratch->splitk, Y, (int)mn);
             } else {
                 detail::fp8_b128_pq_mma_64x64_kernel<1><<<dim3(gn, gm, 1), 128, 0, stream>>>(
-                    sc.xq, sc.sx, W.w, W.scale_inv, Y, nullptr, M, W.N, W.K, scale_out);
+                    scratch->xq, scratch->sx, W.w, W.scale_inv, Y, nullptr, M, W.N, W.K, scale_out);
             }
         } else if (use_fp8_tc && (W.K % 128 == 0)) {
             dim3 grid((W.N + 63) / 64, (M + 63) / 64);

@@ -58,26 +58,29 @@ void HostTableEngine::reset_sequence() {
 
 void HostTableEngine::compute_ngram_ids(const int64_t* token_ids, int num_tokens, int64_t* out_ids_16) {
     const int64_t eos = cfg_.eos_token_id;
-    const int64_t m0 = tables_->layer_multipliers[0];
-    const int64_t m1 = tables_->layer_multipliers[1];
-    const int64_t m2 = tables_->layer_multipliers[2];
+    const uint64_t m0 = static_cast<uint64_t>(tables_->layer_multipliers[0]);
+    const uint64_t m1 = static_cast<uint64_t>(tables_->layer_multipliers[1]);
+    const uint64_t m2 = static_cast<uint64_t>(tables_->layer_multipliers[2]);
 
     for (int t = 0; t < num_tokens; ++t) {
         const int64_t tok = token_ids[t];
         // Exact streaming equivalent of Qwen4MoeTextNGramEmbedding._shift_right_ignore_eos
-        const int64_t s0 = tok;
-        const int64_t s1 = prev1_;
-        const int64_t s2 = (prev1_ == eos) ? eos : prev2_;
+        // Unsigned uint64_t arithmetic avoids signed overflow UB & negative modulo on future models.
+        const uint64_t s0 = static_cast<uint64_t>(tok);
+        const uint64_t s1 = static_cast<uint64_t>(prev1_);
+        const uint64_t s2 = static_cast<uint64_t>((prev1_ == eos) ? eos : prev2_);
 
-        const int64_t mixed2 = (s0 * m0) ^ (s1 * m1);
-        const int64_t mixed3 = mixed2 ^ (s2 * m2);
+        const uint64_t mixed2 = (s0 * m0) ^ (s1 * m1);
+        const uint64_t mixed3 = mixed2 ^ (s2 * m2);
 
         int64_t* row_ids = out_ids_16 + (size_t)t * 16;
         for (int h = 0; h < 8; ++h) {
-            row_ids[h] = (mixed2 % tables_->ngram_heads_vocab_sizes[h]) + tables_->ngram_heads_offsets[h];
+            uint64_t vs = static_cast<uint64_t>(tables_->ngram_heads_vocab_sizes[h]);
+            row_ids[h] = static_cast<int64_t>(mixed2 % vs) + tables_->ngram_heads_offsets[h];
         }
         for (int h = 8; h < 16; ++h) {
-            row_ids[h] = (mixed3 % tables_->ngram_heads_vocab_sizes[h]) + tables_->ngram_heads_offsets[h];
+            uint64_t vs = static_cast<uint64_t>(tables_->ngram_heads_vocab_sizes[h]);
+            row_ids[h] = static_cast<int64_t>(mixed3 % vs) + tables_->ngram_heads_offsets[h];
         }
 
         prev2_ = prev1_;

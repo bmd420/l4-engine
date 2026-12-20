@@ -13,8 +13,8 @@ namespace l4 {
 namespace detail {
 
 // Batched persistent FP8 per-row scaled lm_head: Y[m, row] = scale[row] * dot(X[m, H], W_fp8[row, H]).
-// Works for BOTH full 248,320 vocab AND 32 MiB L2-pinned Top-16K shortlist (V=16384)!
-template <int MAX_M>
+// Works for BOTH full 248,320 vocab (EVICT_FIRST=true) AND 32 MiB L2-pinned shortlist (EVICT_FIRST=false)!
+template <int MAX_M, bool EVICT_FIRST = true>
 __global__ void lm_head_fp8_batch_kernel(
     const __nv_bfloat16* __restrict__ X,     // [M, H=2048]
     const uint8_t* __restrict__ W_fp8,       // [V, H]
@@ -34,8 +34,10 @@ __global__ void lm_head_fp8_batch_kernel(
         for (int i = threadIdx.x; i < H; i += blockDim.x) smem_x[i] = __bfloat162float(X[i]);
         __syncthreads();
 
-        uint64_t evict_pol;
-        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+        uint64_t evict_pol = 0;
+        if constexpr (EVICT_FIRST) {
+            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+        }
         const int k_vec16 = H >> 4;
         const int total_tiles = (V + WARPS - 1) / WARPS;
         for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
@@ -46,9 +48,13 @@ __global__ void lm_head_fp8_batch_kernel(
             #pragma unroll
             for (int k16 = lane_id; k16 < k_vec16; k16 += 32) {
                 uint4 wq;
-                asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
-                             : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
-                             : "l"(w_v + k16), "l"(evict_pol));
+                if constexpr (EVICT_FIRST) {
+                    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                                 : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
+                                 : "l"(w_v + k16), "l"(evict_pol));
+                } else {
+                    wq = w_v[k16];
+                }
                 const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
                 const float* xb = smem_x + (k16 << 4);
                 #pragma unroll
@@ -69,8 +75,10 @@ __global__ void lm_head_fp8_batch_kernel(
         }
         __syncthreads();
 
-        uint64_t evict_pol;
-        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+        uint64_t evict_pol = 0;
+        if constexpr (EVICT_FIRST) {
+            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+        }
         const int k_vec16 = H >> 4;
         const int total_tiles = (V + WARPS - 1) / WARPS;
         for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
@@ -84,9 +92,13 @@ __global__ void lm_head_fp8_batch_kernel(
 
             for (int k16 = lane_id; k16 < k_vec16; k16 += 32) {
                 uint4 wq;
-                asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
-                             : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
-                             : "l"(w_v + k16), "l"(evict_pol));
+                if constexpr (EVICT_FIRST) {
+                    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                                 : "=r"(wq.x), "=r"(wq.y), "=r"(wq.z), "=r"(wq.w)
+                                 : "l"(w_v + k16), "l"(evict_pol));
+                } else {
+                    wq = w_v[k16];
+                }
                 const uint16_t* w2 = reinterpret_cast<const uint16_t*>(&wq);
                 float2 wf[8];
                 #pragma unroll
@@ -119,6 +131,116 @@ __global__ void lm_head_fp8_batch_kernel(
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
                 if (lane_id == 0) logits[(size_t)m * V + row] = v * sc;
+            }
+        }
+    }
+}
+
+// Swapped Register-Direct FP16 Tensor Core lm_head for M in 2..8 (V % 16 == 0, H % 128 == 0).
+// Eliminates scalar ALU bottleneck on both 248K full head (EVICT_FIRST=true) and 32 MiB L2 shortlist (EVICT_FIRST=false)!
+template <bool EVICT_FIRST>
+__global__ void lm_head_fp8_swapped_tc_m8_kernel(
+    const __nv_bfloat16* __restrict__ X,     // [M, H]
+    const uint8_t* __restrict__ W_fp8,       // [V, H]
+    const float* __restrict__ W_scale,       // [V]
+    float* __restrict__ logits,              // [M, V]
+    int M, int V, int H)
+{
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int g = lane_id >> 2;
+    const int t = lane_id & 3;
+
+    uint64_t evict_pol = 0;
+    if constexpr (EVICT_FIRST) {
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(evict_pol));
+    }
+
+    __shared__ half smem_x[8][128]; // 2 KiB static SMEM
+    const int k_blks = H >> 7;
+    const int total_tiles = (V + 63) >> 6;
+
+    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int row0 = tile * 64 + warp_id * 16;
+        const bool warp_active = (row0 < V);
+        const int r0 = row0 + g;
+        const int r1 = r0 + 8;
+
+        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+
+        for (int kb = 0; kb < k_blks; ++kb) {
+            const int k_base = kb << 7;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) {
+                    float fv = __bfloat162float(X[(size_t)m * H + k_base + tid]);
+                    fv = fminf(fmaxf(fv, -65504.0f), 65504.0f);
+                    smem_x[m][tid] = __float2half(fv);
+                } else {
+                    smem_x[m][tid] = __float2half(0.0f);
+                }
+            }
+            __syncthreads();
+
+            if (warp_active) {
+                const uint4* w0_base = reinterpret_cast<const uint4*>(W_fp8 + (size_t)r0 * H + k_base);
+                const uint4* w1_base = reinterpret_cast<const uint4*>(W_fp8 + (size_t)r1 * H + k_base);
+
+                #pragma unroll
+                for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                    const int u4_idx = half_idx * 4 + t;
+                    uint4 wq0, wq1;
+                    if constexpr (EVICT_FIRST) {
+                        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                                     : "=r"(wq0.x), "=r"(wq0.y), "=r"(wq0.z), "=r"(wq0.w)
+                                     : "l"(w0_base + u4_idx), "l"(evict_pol));
+                        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                                     : "=r"(wq1.x), "=r"(wq1.y), "=r"(wq1.z), "=r"(wq1.w)
+                                     : "l"(w1_base + u4_idx), "l"(evict_pol));
+                    } else {
+                        wq0 = w0_base[u4_idx];
+                        wq1 = w1_base[u4_idx];
+                    }
+                    const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&wq0);
+                    const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&wq1);
+                    const uint32_t* xb = reinterpret_cast<const uint32_t*>(&smem_x[g][u4_idx << 4]);
+
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        half2 h_a0 = fp8x2_e4m3_to_half2(p0[s * 2 + 0]);
+                        half2 h_a2 = fp8x2_e4m3_to_half2(p0[s * 2 + 1]);
+                        half2 h_a1 = fp8x2_e4m3_to_half2(p1[s * 2 + 0]);
+                        half2 h_a3 = fp8x2_e4m3_to_half2(p1[s * 2 + 1]);
+                        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&h_a0);
+                        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h_a1);
+                        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h_a2);
+                        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h_a3);
+                        uint32_t b0 = xb[s * 2 + 0];
+                        uint32_t b1 = xb[s * 2 + 1];
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (warp_active) {
+            const float sc0 = W_scale[r0];
+            const float sc1 = W_scale[r1];
+            const int m0 = t * 2;
+            const int m1 = m0 + 1;
+            if (m0 < M) {
+                logits[(size_t)m0 * V + r0] = c0 * sc0;
+                logits[(size_t)m0 * V + r1] = c2 * sc1;
+            }
+            if (m1 < M) {
+                logits[(size_t)m1 * V + r0] = c1 * sc0;
+                logits[(size_t)m1 * V + r1] = c3 * sc1;
             }
         }
     }
@@ -406,21 +528,92 @@ inline void launch_lm_head_fp8(
     CHECK_CUDA(cudaGetLastError());
 }
 
+// Scatter-gather specific vocab rows into L2-pinned shortlist slots:
+// For each i in [0, count): dst_w[slots[i]] = src_w[toks[i]], dst_s[slots[i]] = src_s[toks[i]], dst_map[slots[i]] = toks[i].
+__global__ void scatter_shortlist_rows_kernel(
+    const uint8_t* __restrict__ src_w,
+    const float* __restrict__ src_s,
+    uint8_t* __restrict__ dst_w,
+    float* __restrict__ dst_s,
+    int32_t* __restrict__ dst_map,
+    const int32_t* __restrict__ slots,
+    const int32_t* __restrict__ toks,
+    int count, int H)
+{
+    const int i = blockIdx.x;
+    if (i >= count) return;
+    const int slot = slots[i];
+    const int tok = toks[i];
+    const int h_u4 = H >> 4;
+    const uint4* s_ptr = reinterpret_cast<const uint4*>(src_w + (size_t)tok * H);
+    uint4* d_ptr = reinterpret_cast<uint4*>(dst_w + (size_t)slot * H);
+    for (int k = threadIdx.x; k < h_u4; k += blockDim.x) {
+        d_ptr[k] = s_ptr[k];
+    }
+    if (threadIdx.x == 0) {
+        dst_s[slot] = src_s[tok];
+        dst_map[slot] = tok;
+    }
+}
+
 inline void launch_lm_head_fp8_batch(
     const __nv_bfloat16* X,
     const uint8_t* W_fp8,
     const float* W_scale,
     float* logits,
     int M, int V, int H,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool evict_first = true)
 {
     if (M == 1) {
-        launch_lm_head_fp8(X, W_fp8, W_scale, logits, V, H, stream);
+        size_t smem = (size_t)H * sizeof(float);
+        if (evict_first) {
+            detail::lm_head_fp8_batch_kernel<1, true><<<L4_SM_COUNT * 2, 256, smem, stream>>>(
+                X, W_fp8, W_scale, logits, 1, V, H);
+        } else {
+            detail::lm_head_fp8_batch_kernel<1, false><<<L4_SM_COUNT * 2, 256, smem, stream>>>(
+                X, W_fp8, W_scale, logits, 1, V, H);
+        }
+        CHECK_CUDA(cudaGetLastError());
+        return;
+    }
+    if (M >= 2 && M <= 8 && (V % 16 == 0) && (H % 128 == 0)) {
+        int grid = std::min((V + 63) / 64, L4_SM_COUNT * 4);
+        if (evict_first) {
+            detail::lm_head_fp8_swapped_tc_m8_kernel<true><<<grid, 128, 0, stream>>>(
+                X, W_fp8, W_scale, logits, M, V, H);
+        } else {
+            detail::lm_head_fp8_swapped_tc_m8_kernel<false><<<grid, 128, 0, stream>>>(
+                X, W_fp8, W_scale, logits, M, V, H);
+        }
+        CHECK_CUDA(cudaGetLastError());
         return;
     }
     size_t smem = (size_t)8 * H * sizeof(__nv_bfloat16);
-    detail::lm_head_fp8_batch_kernel<8><<<L4_SM_COUNT * 2, 256, smem, stream>>>(
-        X, W_fp8, W_scale, logits, M, V, H);
+    if (evict_first) {
+        detail::lm_head_fp8_batch_kernel<8, true><<<L4_SM_COUNT * 2, 256, smem, stream>>>(
+            X, W_fp8, W_scale, logits, M, V, H);
+    } else {
+        detail::lm_head_fp8_batch_kernel<8, false><<<L4_SM_COUNT * 2, 256, smem, stream>>>(
+            X, W_fp8, W_scale, logits, M, V, H);
+    }
+    CHECK_CUDA(cudaGetLastError());
+}
+
+inline void launch_scatter_shortlist_rows(
+    const uint8_t* src_w,
+    const float* src_s,
+    uint8_t* dst_w,
+    float* dst_s,
+    int32_t* dst_map,
+    const int32_t* d_slots,
+    const int32_t* d_toks,
+    int count, int H,
+    cudaStream_t stream)
+{
+    if (count <= 0) return;
+    scatter_shortlist_rows_kernel<<<count, 128, 0, stream>>>(
+        src_w, src_s, dst_w, dst_s, dst_map, d_slots, d_toks, count, H);
     CHECK_CUDA(cudaGetLastError());
 }
 

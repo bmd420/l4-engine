@@ -31,6 +31,7 @@ class EngineConfig:
     dflash2_fp8: bool = True
     dflash2_shortlist: bool = False
     dflash2_shortlist_size: int = 16384
+    dflash2_adaptive_verify: bool = True
     max_layers: int = -1
     skip_engram: bool = False
     http_streams: int = 12
@@ -55,6 +56,7 @@ class EngineConfig:
         opts.dflash2_fp8 = self.dflash2_fp8
         opts.dflash2_shortlist = self.dflash2_shortlist
         opts.dflash2_shortlist_size = self.dflash2_shortlist_size
+        opts.dflash2_adaptive_verify = self.dflash2_adaptive_verify
         opts.http_streams = self.http_streams
         opts.hf_token = self.hf_token
         return opts
@@ -104,6 +106,7 @@ class _RollingStopMatcher:
         self._stops = [s for s in stops if s]
         self._max_len = max((len(s) for s in self._stops), default=0)
         self._tail = ""
+        self._pending = ""
 
     def __bool__(self) -> bool:
         return bool(self._stops)
@@ -126,6 +129,36 @@ class _RollingStopMatcher:
         else:
             self._tail = ""
         return None
+
+    def holdback_feed(self, delta: str) -> tuple[str, bool]:
+        """Holds back up to max_stop_len-1 chars so straddling stop prefixes never leak over SSE."""
+        if not self._stops:
+            return delta, False
+        self._pending += delta
+        cut_pos: int | None = None
+        for s in self._stops:
+            idx = self._pending.find(s)
+            if idx >= 0 and (cut_pos is None or idx < cut_pos):
+                cut_pos = idx
+        if cut_pos is not None:
+            emit = self._pending[:cut_pos]
+            self._pending = ""
+            return emit, True
+        keep = self._max_len - 1
+        if keep <= 0:
+            emit = self._pending
+            self._pending = ""
+            return emit, False
+        if len(self._pending) > keep:
+            emit = self._pending[:-keep]
+            self._pending = self._pending[-keep:]
+            return emit, False
+        return "", False
+
+    def flush(self) -> str:
+        rem = self._pending
+        self._pending = ""
+        return rem
 
 
 class Qwen4Engine:
@@ -417,14 +450,12 @@ class Qwen4Engine:
                     if not delta:
                         continue
                     if matcher:
-                        cut = matcher.feed(delta)
-                        if cut is not None:
+                        delta, matched = matcher.holdback_feed(delta)
+                        if matched:
                             hit_stop_str = True
                             cancel.set()
-                            if cut > 0:
-                                delta = delta[:cut]
-                            else:
-                                continue
+                        if not delta:
+                            continue
                     if parse_thinking and in_think:
                         think_buf += delta
                         end_i = think_buf.find("</think>")
@@ -449,7 +480,17 @@ class Qwen4Engine:
                 elif kind == "done":
                     raw_ids, timing = payload
                     tail = detok.flush()
-                    if tail and not hit_stop_str:
+                    if matcher and not hit_stop_str:
+                        if tail:
+                            emitted, matched = matcher.holdback_feed(tail)
+                            if matched:
+                                hit_stop_str = True
+                                tail = emitted
+                            else:
+                                tail = emitted + matcher.flush()
+                        else:
+                            tail = matcher.flush()
+                    if tail:
                         if parse_thinking and in_think:
                             think_buf += tail
                         else:

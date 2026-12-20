@@ -200,6 +200,26 @@ class TestDetokenizerAndStops(unittest.TestCase):
         self.assertIsNone(m3.feed("line1\n"))
         self.assertEqual(m3.feed("\nline2"), -1)
 
+    def test_rolling_stop_holdback_no_prefix_leak(self) -> None:
+        m = _RollingStopMatcher(["STOP", "```"])
+        out = []
+        for tok in ["hello ", "ST", "OP world"]:
+            emitted, matched = m.holdback_feed(tok)
+            out.append(emitted)
+            if matched:
+                break
+        # "ST" must NEVER leak before "OP" arrives!
+        self.assertEqual("".join(out), "hello ")
+
+        m2 = _RollingStopMatcher(["STOP"])
+        out2 = []
+        for tok in ["hello ", "ST", "AR"]:
+            emitted, matched = m2.holdback_feed(tok)
+            self.assertFalse(matched)
+            out2.append(emitted)
+        out2.append(m2.flush())
+        self.assertEqual("".join(out2), "hello STAR")
+
 
 class TestServerHardening(unittest.TestCase):
     def setUp(self) -> None:

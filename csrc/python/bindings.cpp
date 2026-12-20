@@ -66,6 +66,7 @@ NB_MODULE(_l4_engine, m) {
         .def_rw("dflash2_fp8", &l4::RunnerOptions::dflash2_fp8)
         .def_rw("dflash2_shortlist", &l4::RunnerOptions::dflash2_shortlist)
         .def_rw("dflash2_shortlist_size", &l4::RunnerOptions::dflash2_shortlist_size)
+        .def_rw("dflash2_adaptive_verify", &l4::RunnerOptions::dflash2_adaptive_verify)
         .def_rw("dflash2_tap_hc_mean", &l4::RunnerOptions::dflash2_tap_hc_mean)
         .def_rw("http_streams", &l4::RunnerOptions::http_streams)
         .def_rw("hf_token", &l4::RunnerOptions::hf_token);
@@ -119,6 +120,9 @@ NB_MODULE(_l4_engine, m) {
         .def("has_dflash2", &l4::Qwen4Runner::has_dflash2)
         .def("is_paged_kv", &l4::Qwen4Runner::is_paged_kv)
         .def("paged_hot_tokens", &l4::Qwen4Runner::paged_hot_tokens)
+        .def("save_prefix_checkpoint", &l4::Qwen4Runner::save_prefix_checkpoint, nb::call_guard<nb::gil_scoped_release>())
+        .def("restore_prefix_checkpoint", &l4::Qwen4Runner::restore_prefix_checkpoint, nb::call_guard<nb::gil_scoped_release>())
+        .def("has_prefix_checkpoint", &l4::Qwen4Runner::has_prefix_checkpoint)
         .def("vocab_size", [](const l4::Qwen4Runner& self) { return self.config().vocab_size; })
         .def("eos_token_id", [](const l4::Qwen4Runner& self) { return self.config().eos_token_id; })
         .def(

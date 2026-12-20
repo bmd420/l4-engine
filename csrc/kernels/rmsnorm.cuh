@@ -35,7 +35,7 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem_buf) {
     return smem_buf[0];
 }
 
-// Each CTA normalizes one group of length `group_size` inside row `m`.
+// Each CTA normalizes one group of length `group_size` inside row `m` (uint4-vectorized when group_size % 8 == 0).
 // Grid: [M * num_groups], Block: 128 or 256 threads.
 __global__ void rmsnorm_grouped_bf16_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -55,17 +55,52 @@ __global__ void rmsnorm_grouped_bf16_kernel(
     const __nv_bfloat16* w_row = weight_per_group ? (w + (size_t)g * group_size) : w;
 
     float sum_sq = 0.0f;
-    for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
-        float v = __bfloat162float(x_row[i]);
-        sum_sq += v * v;
-    }
-    float total_sq = block_reduce_sum(sum_sq, smem);
-    float inv_rms = rsqrtf(total_sq / (float)group_size + eps);
+    if ((group_size & 7) == 0) {
+        const int g8 = group_size >> 3;
+        const uint4* x8 = reinterpret_cast<const uint4*>(x_row);
+        for (int i = threadIdx.x; i < g8; i += blockDim.x) {
+            uint4 xv = x8[i];
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(xp[j]);
+                sum_sq += f.x * f.x + f.y * f.y;
+            }
+        }
+        float total_sq = block_reduce_sum(sum_sq, smem);
+        float inv_rms = rsqrtf(total_sq / (float)group_size + eps);
 
-    for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
-        float v = __bfloat162float(x_row[i]) * inv_rms;
-        float sc = 1.0f + __bfloat162float(w_row[i]); // Qwen4MoeTextRMSNorm: (1 + w)
-        o_row[i] = __float2bfloat16(v * sc);
+        const uint4* w8 = reinterpret_cast<const uint4*>(w_row);
+        uint4* o8 = reinterpret_cast<uint4*>(o_row);
+        for (int i = threadIdx.x; i < g8; i += blockDim.x) {
+            uint4 xv = x8[i];
+            uint4 wv = w8[i];
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            uint4 ov;
+            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __bfloat1622float2(xp[j]);
+                float2 wf = __bfloat1622float2(wp[j]);
+                op[j] = __floats2bfloat162_rn(xf.x * inv_rms * (1.0f + wf.x),
+                                              xf.y * inv_rms * (1.0f + wf.y));
+            }
+            o8[i] = ov;
+        }
+    } else {
+        for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+            float v = __bfloat162float(x_row[i]);
+            sum_sq += v * v;
+        }
+        float total_sq = block_reduce_sum(sum_sq, smem);
+        float inv_rms = rsqrtf(total_sq / (float)group_size + eps);
+
+        for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+            float v = __bfloat162float(x_row[i]) * inv_rms;
+            float sc = 1.0f + __bfloat162float(w_row[i]);
+            o_row[i] = __float2bfloat16(v * sc);
+        }
     }
 }
 
@@ -89,19 +124,61 @@ __global__ void rmsnorm_gated_bf16_kernel(
     __nv_bfloat16* o_row = out + (size_t)row * dim;
 
     float sum_sq = 0.0f;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        float v = __bfloat162float(x_row[i]);
-        sum_sq += v * v;
-    }
-    float total_sq = block_reduce_sum(sum_sq, smem);
-    float inv_rms = rsqrtf(total_sq / (float)dim + eps);
+    if ((dim & 7) == 0) {
+        const int d8 = dim >> 3;
+        const uint4* x8 = reinterpret_cast<const uint4*>(x_row);
+        for (int i = threadIdx.x; i < d8; i += blockDim.x) {
+            uint4 xv = x8[i];
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(xp[j]);
+                sum_sq += f.x * f.x + f.y * f.y;
+            }
+        }
+        float total_sq = block_reduce_sum(sum_sq, smem);
+        float inv_rms = rsqrtf(total_sq / (float)dim + eps);
 
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        float xn = __bfloat162float(__float2bfloat16(__bfloat162float(x_row[i]) * inv_rms));
-        float scaled = __bfloat162float(w[i]) * xn;
-        float zv = __bfloat162float(z_row[i]);
-        float g = use_sigmoid ? sigmoid_f32(zv) : silu_f32(zv);
-        o_row[i] = __float2bfloat16(scaled * g);
+        const uint4* z8 = reinterpret_cast<const uint4*>(z_row);
+        const uint4* w8 = reinterpret_cast<const uint4*>(w);
+        uint4* o8 = reinterpret_cast<uint4*>(o_row);
+        for (int i = threadIdx.x; i < d8; i += blockDim.x) {
+            uint4 xv = x8[i];
+            uint4 zv = z8[i];
+            uint4 wv = w8[i];
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const __nv_bfloat162* zp = reinterpret_cast<const __nv_bfloat162*>(&zv);
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            uint4 ov;
+            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __bfloat1622float2(xp[j]);
+                float2 zf = __bfloat1622float2(zp[j]);
+                float2 wf = __bfloat1622float2(wp[j]);
+                float xn0 = __bfloat162float(__float2bfloat16(xf.x * inv_rms));
+                float xn1 = __bfloat162float(__float2bfloat16(xf.y * inv_rms));
+                float g0 = use_sigmoid ? sigmoid_f32(zf.x) : silu_f32(zf.x);
+                float g1 = use_sigmoid ? sigmoid_f32(zf.y) : silu_f32(zf.y);
+                op[j] = __floats2bfloat162_rn(wf.x * xn0 * g0, wf.y * xn1 * g1);
+            }
+            o8[i] = ov;
+        }
+    } else {
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+            float v = __bfloat162float(x_row[i]);
+            sum_sq += v * v;
+        }
+        float total_sq = block_reduce_sum(sum_sq, smem);
+        float inv_rms = rsqrtf(total_sq / (float)dim + eps);
+
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+            float xn = __bfloat162float(__float2bfloat16(__bfloat162float(x_row[i]) * inv_rms));
+            float scaled = __bfloat162float(w[i]) * xn;
+            float zv = __bfloat162float(z_row[i]);
+            float g = use_sigmoid ? sigmoid_f32(zv) : silu_f32(zv);
+            o_row[i] = __float2bfloat16(scaled * g);
+        }
     }
 }
 
@@ -122,20 +199,70 @@ __global__ void rmsnorm_1centered_bf16_kernel(
     __nv_bfloat16* r_row = residual_inout ? (residual_inout + (size_t)row * dim) : nullptr;
 
     float sum_sq = 0.0f;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        float v = __bfloat162float(x_row[i]);
-        if (r_row) {
-            v = __bfloat162float(r_row[i]) + v;
-            r_row[i] = __float2bfloat16(v);
+    if ((dim & 7) == 0) {
+        const int d8 = dim >> 3;
+        const uint4* x8 = reinterpret_cast<const uint4*>(x_row);
+        uint4* r8 = r_row ? reinterpret_cast<uint4*>(r_row) : nullptr;
+        for (int i = threadIdx.x; i < d8; i += blockDim.x) {
+            uint4 xv = x8[i];
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            if (r8) {
+                uint4 rv = r8[i];
+                __nv_bfloat162* rp = reinterpret_cast<__nv_bfloat162*>(&rv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(xp[j]);
+                    float2 rf = __bfloat1622float2(rp[j]);
+                    float v0 = rf.x + xf.x, v1 = rf.y + xf.y;
+                    rp[j] = __floats2bfloat162_rn(v0, v1);
+                    sum_sq += v0 * v0 + v1 * v1;
+                }
+                r8[i] = rv;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(xp[j]);
+                    sum_sq += xf.x * xf.x + xf.y * xf.y;
+                }
+            }
         }
-        sum_sq += v * v;
-    }
-    float total_sq = block_reduce_sum(sum_sq, smem);
-    float inv_rms = rsqrtf(total_sq / (float)dim + eps);
+        float total_sq = block_reduce_sum(sum_sq, smem);
+        float inv_rms = rsqrtf(total_sq / (float)dim + eps);
 
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        float v = r_row ? __bfloat162float(r_row[i]) : __bfloat162float(x_row[i]);
-        o_row[i] = __float2bfloat16(v * inv_rms * __bfloat162float(w[i]));
+        const uint4* src8 = r8 ? reinterpret_cast<const uint4*>(r8) : x8;
+        const uint4* w8 = reinterpret_cast<const uint4*>(w);
+        uint4* o8 = reinterpret_cast<uint4*>(o_row);
+        for (int i = threadIdx.x; i < d8; i += blockDim.x) {
+            uint4 sv = src8[i];
+            uint4 wv = w8[i];
+            const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            uint4 ov;
+            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 sf = __bfloat1622float2(sp[j]);
+                float2 wf = __bfloat1622float2(wp[j]);
+                op[j] = __floats2bfloat162_rn(sf.x * inv_rms * wf.x, sf.y * inv_rms * wf.y);
+            }
+            o8[i] = ov;
+        }
+    } else {
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+            float v = __bfloat162float(x_row[i]);
+            if (r_row) {
+                v = __bfloat162float(r_row[i]) + v;
+                r_row[i] = __float2bfloat16(v);
+            }
+            sum_sq += v * v;
+        }
+        float total_sq = block_reduce_sum(sum_sq, smem);
+        float inv_rms = rsqrtf(total_sq / (float)dim + eps);
+
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+            float v = r_row ? __bfloat162float(r_row[i]) : __bfloat162float(x_row[i]);
+            o_row[i] = __float2bfloat16(v * inv_rms * __bfloat162float(w[i]));
+        }
     }
 }
 

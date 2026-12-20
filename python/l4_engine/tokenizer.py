@@ -258,7 +258,8 @@ class Qwen4Tokenizer:
     ) -> tuple[str, bool]:
         """Render messages into Qwen4 ChatML string. Returns (prompt_str, started_in_thinking)."""
         # Map OpenAI's "medium" cleanly to Qwen4's "low" if passed by an external OpenAI client
-        eff = reasoning_effort
+        # Normalize None (e.g. JSON `"reasoning_effort": null`) to "off" unless enable_thinking=True
+        eff = reasoning_effort if reasoning_effort is not None else "off"
         if eff == "medium":
             eff = "low"
         if enable_thinking is False:
