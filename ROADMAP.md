@@ -224,3 +224,57 @@ flowchart LR
 1. **Opt-In `MoE-Spec` Tail-Budgeting (`--moe-spec-budget <B>`, default `0` = OFF/exact):** Keep Token 0's 8 experts 100% exact; rank experts for draft slots `1..M-1` by cumulative router probability and cap total unique experts/layer at `B` (e.g., `B = 32`, `-6.5 ms/step`, targeting `265–285 tok/s` on `dijkstra` and `~390 tok/s` on `pp512`). Must publish side-by-side exactness/acceptance/quality benchmarks before recommending any default `B`.
 2. **Experimental FP4 Dense (`mHC` / `GDN` / `QSA`) Probe (OFF by default):** Only if chasing past the `264 GB/s` FP8-dense wall (`~95 tok/s` `M=1` / `~245 tok/s` exact `dijkstra`); gate strictly on real-checkpoint perplexity & coding/math parity.
 3. **`Inkling 2 Mini` + `DSpark` (`thinkingmachines/Inkling-2-Mini`):** Implement Block-32 `MXFP8` L20–23 + `AttnRes` + `DSpark` drafter directly atop the hardened Milestone 4C `sm_89` speed stack.
+
+---
+
+## 6. Post-4C Empirical Evaluation & Updated Priorities (`fee2e11` + Thinking Fix)
+
+### What the Live M4A–M4C Run Proved
+- **Strong exact speedups with 0 regressions:**
+  - `paris`: `69.3 → 124.4 tok/s` (**`+79.4%`**, `1.36×` `llama-server` MTP)
+  - `general`: `57.2 → 92.1 tok/s` (**`+61.1%`**, eliminated the `-10.5%` regression below `M=1`)
+  - `math`: `115.5 → 138.2 tok/s` (**`+19.6%`**, `1.37×` MTP)
+  - `dijkstra`: `149.3 → 156.8 tok/s` (`1.68×` MTP / `1.89×` DFlash; `T=0.7`: `160.0 tok/s`)
+  - `pp512_tg128`: `216.0 → 236.3 tok/s` (**`1.90×` DFlash**, `AL=8.000`)
+  - Prefill: `pp512 1,852 → 2,402 tok/s` (`+29.7%`), `pp1024 1,951 → 2,487 tok/s` (`+27.5%`), `pp2048 1,865 → 2,316 tok/s` (`+24.2%`)
+  - Multi-turn prefix reuse: `9.2×` TTFT (`196.5 → 21.4 ms`, `32/32` exact); Host checkpoint restore: `17.3 ms` (`32/32` exact)
+  - `tokenizers>=0.20,<1.0` (`f9f35b8`) confirmed mandatory (`tokenizers 1.0` moved `.encode()`/`.decode()` to `CompiledTokenizer`).
+- **Two hypotheses falsified cleanly on silicon (Verify → Measure → Keep):**
+  1. Scalar FP32 `gdn_chunk16_prefill_kernel` spilled dynamically indexed arrays (`136.95 ms` vs `25.24 ms` sequential); reverted cleanly.
+  2. Blanket `swapped_tc` (`W(m16)×X(n8)`) starved SMs on small-N/large-K shapes (`mhc_down 9.13 vs 1.98 ms`); scoped strictly to `K<=512 && N>=2048` and the L2-pinned 16K shortlist (`0.0424 ms @ 791 GB/s`, `2.35×` faster).
+
+### New Bottlenecks Uncovered by M4 Telemetry (Do These Before 4D!)
+1. **Stale hardcoded costs in `choose_adaptive_verify_m` (`qwen4_runner.cu:1446-1447`):**
+   - Hardcoded `t_draft = 2.1 / 4.3 ms` and `t_ver = {16.0, 21.5, 29.0} ms` vs actual measured `t_draft = 2.62 / 5.00 ms` and `t_ver = {19.91, 22.93–23.87, 29.44–29.88} ms`.
+   - Underestimating `M=3` by `~3.9 ms` and `M=5` by `~1.4–2.4 ms` prematurely truncates `dijkstra` (`AL 5.47 → 4.62`) and `pp512` (`8.00 → 7.65`). **Fix:** Replace constants with an online per-bucket EMA of measured `t_draft` and `t_ver[ci]`.
+2. **Shortlist base IDs are still raw `0..12223` (`qwen4_runner.cu:578-593`):**
+   - Explains why `dijkstra` dropped `AL 5.47 → 4.29` under the 16K L2 shortlist despite `0.0424 ms` head latency.
+   - **Fix (0 VRAM):** Bake a real offline frequency-ranked Qwen4 12K base table (`English + Python/C++/code + math + control tokens`), keeping the 4K dynamic prompt ring.
+   - **New architectural idea — 4-bit L2-pinned shortlist (`~30K` rows in `32 MiB` persisting L2):** Packing NVFP4/INT4 shortlist weights fits **`~2×` vocab coverage** in the same `33 MiB` persisting L2 window at similar `~40–60 µs` latency while keeping verify 100% exact FP8 over all 248,320 tokens.
+3. **DFlash2 draft backbone is `2.66×` over its GDDR6 roof (`2.58 ms` vs `0.97 ms`):**
+   - `lm_head` is only `0.042 ms`, leaving `~2.58 ms` for a `256 MiB` FP8 backbone (`~90` unfused launches/step, `DF_GQA_SPLITS=16` = 32 CTAs leaving 45% of 58 SMs idle).
+   - **Fix:** Pack `QKV` + `gate_up+SwiGLU`, fuse `grouped_conv`, bump `DF_GQA_SPLITS=29` (58 CTAs) → targets `draft: 2.62 → ~1.35 ms` (`+10–15%` end-to-end tok/s across every prompt!).
+4. **`commit_stream_` GDDR6 contention on Full 248K:**
+   - On **Full 248K**, overlapping `gdn_commit_batch` (`120 MiB` GDDR6) with Full 248K `lm_head` (`486 MiB` GDDR6) pushed `draft` up `4.38 → 5.10 ms` while trimming `commit` `0.80 → 0.53 ms` (roughly net neutral).
+   - On **16K L2 shortlist**, `lm_head` reads from L2 instead of GDDR6, so overlap stays beneficial — **gate `commit_stream_` overlap strictly on `dflash2_shortlist` (or run `draft` backbone before launching commit)**.
+5. **`PP512` accounted gap (`159.34 ms` vs `213.18 ms` = `53.8 ms` unaccounted) + MoE weight-read floor:**
+   - `PP512` MoE reads nearly all 256 experts (`~18.1 GB / 264 GB/s = 68.2 ms` floor); measured `90.1 ms` is already **`76%` of roof**, whereas `PP1024` MoE is only `107.4 ms` (`+17.3 ms` for `2×` tokens!).
+   - **Free win:** Add `--max-chunk 2048` option (scratch `~444 MiB`, fits comfortably in `2,237 MiB` free VRAM @ 8K) to amortize the `68.2 ms` MoE read over 4× tokens on long prompts, add BF16/FP16 TC chunkwise GDN (`25.2 → ~4 ms` @ `PP512`, `54 → ~7 ms` @ `PP1024`), and profile the missing `53.8 ms` (QSA prefill, DFlash2 `ctx_kv`, Engram DDR4 gathers, `mHC`/norms).
+6. **Bug fixed post-`fee2e11`: Qwen4 `<think>`/`</think>` special-token stripping (`tokenizer.py`, `engine.py`):**
+   - `skip_special_tokens=True` stripped Qwen4's `"special": true` `</think>` token before `split_thinking()` / `think_buf.find("</think>")` could detect it, trapping clients in `reasoning_content` mode even after the model completed its answer. Also fixed `rendered.rstrip().endswith("<think>")`, added `<think>` open-tag detection in streaming when `started_in_thinking=False`, and added `Connection: close` on HTTP `413` responses (`server.py`).
+
+### Updated Milestone Sequence
+1. **Milestone 4C.1 (Quick Exact Wins, Highest ROI):**
+   - Online EMA calibration for `choose_adaptive_verify_m`
+   - Real frequency-ranked 12K base shortlist table (or test 4-bit ~30K L2-pinned shortlist)
+   - DFlash2 draft fusion (`QKV`, `gate_up+SwiGLU`, `DF_GQA_SPLITS=29`) + gate `commit_stream_` overlap cleanly
+   - Account for missing `53.8 ms` in `profile_pp512.cu` + `--max-chunk 2048` sweep
+2. **Milestone 4C.2 (Remaining Exact Heavy Kernels):**
+   - BF16/FP16 Tensor Core chunkwise GDN prefill (`chunk=32/64`)
+   - `8×`-deduplicated QSA `M<=8` GQA + FA2 TC QSA prefill
+   - Contiguous weight-packing fusions + CUDA Graph fork-join (`side_stream_`)
+   - Optional: native `nvidia/Qwen4-35B-A3B-NVFP4` live streaming check + `verify_qwen4_parity.py` re-check
+3. **Milestone 4D (Strictly After 4C.1, Reordered for Real Value):**
+   - **Priority 1:** Opt-in `MoE-Spec` (`--moe-spec-budget <B>`, default `0` = OFF/exact) — highest remaining decode multiplier (`~220–250 → 270–350+ tok/s` coding) with explicit side-by-side exactness/quality ablations (also test **confidence-gated `MoE-Spec`**: strict exact on Token 0 + high-confidence slots, tail-budget only slots `k >= 3`).
+   - **Priority 2:** `thinkingmachines/Inkling-2-Mini` + `DSpark` (`MXFP8` L20–23 + `AttnRes`) — validates generality of the hardened `sm_89` engine on a second frontier architecture.
+   - **Priority 3 (Deferred / Low Priority):** Experimental FP4 dense (`mHC`/`GDN`/`QSA`) — likely degraded accuracy on mHC/GDN gates for modest gain vs `MoE-Spec` + DFlash2 fusion.

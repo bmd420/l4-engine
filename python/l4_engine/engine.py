@@ -7,7 +7,16 @@ import threading
 from typing import Any, Iterator, Sequence
 
 from . import _l4_engine
-from .tokenizer import Qwen4Tokenizer, split_thinking
+from .tokenizer import Qwen4Tokenizer, split_thinking, split_thinking_ids
+
+
+def _partial_tag_suffix(text: str, tag: str) -> int:
+    """Length of the longest non-empty suffix of `text` that is a strict prefix of `tag`."""
+    max_k = min(len(text), len(tag) - 1)
+    for k in range(max_k, 0, -1):
+        if text.endswith(tag[:k]):
+            return k
+    return 0
 
 
 DEFAULT_MODEL_REPO = "willyb23/Qwen4-35B-A3B-NVFP4-FP8-Dense"
@@ -355,17 +364,36 @@ class Qwen4Engine:
 
         raw_ids = list(raw_ids)
         clean_ids = self._trim_stop_tokens(raw_ids, stop_set)
-        text = self.tokenizer.decode(clean_ids, skip_special_tokens=True)
+        reasoning: str | None = None
+        if parse_thinking:
+            ts_id = getattr(self.tokenizer, "think_start_id", None)
+            te_id = getattr(self.tokenizer, "think_end_id", None)
+            r_ids, c_ids, saw_think_tok = split_thinking_ids(
+                clean_ids, ts_id, te_id, started_in_thinking=started_in_thinking
+            )
+            if saw_think_tok:
+                r_txt = self.tokenizer.decode(r_ids, skip_special_tokens=True).strip()
+                c_txt = self.tokenizer.decode(c_ids, skip_special_tokens=True).lstrip("\n")
+                reasoning = r_txt or None
+                text = c_txt
+            else:
+                text = self.tokenizer.decode(clean_ids, skip_special_tokens=True)
+                reasoning, text = split_thinking(text, started_in_thinking=started_in_thinking)
+        else:
+            text = self.tokenizer.decode(clean_ids, skip_special_tokens=True)
+
         for s in stops_str:
             if s:
                 idx = text.find(s)
                 if idx >= 0:
                     text = text[:idx]
                     hit_stop_str = True
-
-        reasoning: str | None = None
-        if parse_thinking:
-            reasoning, text = split_thinking(text, started_in_thinking=started_in_thinking)
+                if reasoning:
+                    r_idx = reasoning.find(s)
+                    if r_idx >= 0:
+                        reasoning = reasoning[:r_idx].strip() or None
+                        text = ""
+                        hit_stop_str = True
 
         return GenerationResult(
             text=text,
@@ -433,9 +461,75 @@ class Qwen4Engine:
 
         detok = self.tokenizer.new_stream_detokenizer(skip_special_tokens=True)
         matcher = _RollingStopMatcher(stops_str)
+        ts_id = getattr(self.tokenizer, "think_start_id", None) if parse_thinking else None
+        te_id = getattr(self.tokenizer, "think_end_id", None) if parse_thinking else None
         in_think = parse_thinking and started_in_thinking
         think_buf = ""
+        open_buf = ""
+        skip_leading_nl = False
         hit_stop_str = False
+
+        def _emit_stream_text(text_chunk: str, as_reasoning: bool) -> list[dict[str, Any]]:
+            nonlocal hit_stop_str, skip_leading_nl
+            if not text_chunk:
+                return []
+            if not as_reasoning and skip_leading_nl:
+                text_chunk = text_chunk.lstrip("\n")
+                if not text_chunk:
+                    return []
+                skip_leading_nl = False
+            if matcher:
+                text_chunk, matched = matcher.holdback_feed(text_chunk)
+                if matched:
+                    hit_stop_str = True
+                    cancel.set()
+            if not text_chunk:
+                return []
+            if as_reasoning:
+                return [{"reasoning_content": text_chunk, "content": None, "finish_reason": None}]
+            return [{"reasoning_content": None, "content": text_chunk, "finish_reason": None}]
+
+        def _consume_parsed_text(text_chunk: str) -> list[dict[str, Any]]:
+            nonlocal in_think, think_buf, open_buf, skip_leading_nl
+            events: list[dict[str, Any]] = []
+            pending = text_chunk
+            while pending:
+                if in_think:
+                    think_buf += pending
+                    pending = ""
+                    end_i = think_buf.find("</think>")
+                    if end_i >= 0:
+                        r_part = think_buf[:end_i]
+                        pending = think_buf[end_i + len("</think>") :]
+                        think_buf = ""
+                        in_think = False
+                        skip_leading_nl = True
+                        events.extend(_emit_stream_text(r_part, as_reasoning=True))
+                    else:
+                        hold = _partial_tag_suffix(think_buf, "</think>")
+                        safe = len(think_buf) - hold
+                        if safe > 0:
+                            emit = think_buf[:safe]
+                            think_buf = think_buf[safe:]
+                            events.extend(_emit_stream_text(emit, as_reasoning=True))
+                else:
+                    open_buf += pending
+                    pending = ""
+                    start_i = open_buf.find("<think>")
+                    if start_i >= 0:
+                        c_part = open_buf[:start_i]
+                        pending = open_buf[start_i + len("<think>") :]
+                        open_buf = ""
+                        in_think = True
+                        events.extend(_emit_stream_text(c_part, as_reasoning=False))
+                    else:
+                        hold = _partial_tag_suffix(open_buf, "<think>")
+                        safe = len(open_buf) - hold
+                        if safe > 0:
+                            emit = open_buf[:safe]
+                            open_buf = open_buf[safe:]
+                            events.extend(_emit_stream_text(emit, as_reasoning=False))
+            return events
 
         try:
             while True:
@@ -444,59 +538,80 @@ class Qwen4Engine:
                     raise payload
                 if kind == "tok":
                     tid = payload
-                    if tid in stop_set:
+                    if hit_stop_str or tid in stop_set:
+                        continue
+                    # Track <think>/<\/think> at token-ID level so special=true tokens
+                    # stripped by skip_special_tokens=True never trap streaming in reasoning mode!
+                    if parse_thinking and ts_id is not None and tid == ts_id:
+                        tail = detok.flush()
+                        detok = self.tokenizer.new_stream_detokenizer(skip_special_tokens=True)
+                        if tail:
+                            for ev in _consume_parsed_text(tail):
+                                yield ev
+                        if open_buf:
+                            for ev in _emit_stream_text(open_buf, as_reasoning=False):
+                                yield ev
+                            open_buf = ""
+                        if matcher and not hit_stop_str:
+                            rem = matcher.flush()
+                            if rem:
+                                yield {"reasoning_content": None, "content": rem, "finish_reason": None}
+                        in_think = True
+                        skip_leading_nl = False
+                        continue
+                    if parse_thinking and te_id is not None and tid == te_id:
+                        tail = detok.flush()
+                        detok = self.tokenizer.new_stream_detokenizer(skip_special_tokens=True)
+                        if tail:
+                            for ev in _consume_parsed_text(tail):
+                                yield ev
+                        if think_buf:
+                            for ev in _emit_stream_text(think_buf, as_reasoning=True):
+                                yield ev
+                            think_buf = ""
+                        if matcher and not hit_stop_str:
+                            rem = matcher.flush()
+                            if rem:
+                                yield {"reasoning_content": rem, "content": None, "finish_reason": None}
+                        in_think = False
+                        skip_leading_nl = True
                         continue
                     delta = detok.push(tid)
                     if not delta:
                         continue
-                    if matcher:
-                        delta, matched = matcher.holdback_feed(delta)
-                        if matched:
-                            hit_stop_str = True
-                            cancel.set()
-                        if not delta:
-                            continue
-                    if parse_thinking and in_think:
-                        think_buf += delta
-                        end_i = think_buf.find("</think>")
-                        if end_i >= 0:
-                            r_part = think_buf[:end_i]
-                            c_part = think_buf[end_i + len("</think>") :].lstrip("\n")
-                            in_think = False
-                            think_buf = ""
-                            if r_part:
-                                yield {"reasoning_content": r_part, "content": None, "finish_reason": None}
-                            if c_part:
-                                yield {"reasoning_content": None, "content": c_part, "finish_reason": None}
-                        else:
-                            # Hold back up to len("</think>")-1 chars in case tag straddles tokens
-                            safe = len(think_buf) - 8
-                            if safe > 0:
-                                emit = think_buf[:safe]
-                                think_buf = think_buf[safe:]
-                                yield {"reasoning_content": emit, "content": None, "finish_reason": None}
+                    if parse_thinking:
+                        for ev in _consume_parsed_text(delta):
+                            yield ev
                     else:
-                        yield {"reasoning_content": None, "content": delta, "finish_reason": None}
+                        for ev in _emit_stream_text(delta, as_reasoning=False):
+                            yield ev
                 elif kind == "done":
                     raw_ids, timing = payload
                     tail = detok.flush()
-                    if matcher and not hit_stop_str:
-                        if tail:
-                            emitted, matched = matcher.holdback_feed(tail)
-                            if matched:
-                                hit_stop_str = True
-                                tail = emitted
-                            else:
-                                tail = emitted + matcher.flush()
-                        else:
-                            tail = matcher.flush()
                     if tail:
-                        if parse_thinking and in_think:
-                            think_buf += tail
+                        if parse_thinking:
+                            for ev in _consume_parsed_text(tail):
+                                yield ev
                         else:
-                            yield {"reasoning_content": None, "content": tail, "finish_reason": None}
-                    if parse_thinking and think_buf:
-                        yield {"reasoning_content": think_buf, "content": None, "finish_reason": None}
+                            for ev in _emit_stream_text(tail, as_reasoning=False):
+                                yield ev
+                    if parse_thinking:
+                        if think_buf:
+                            for ev in _emit_stream_text(think_buf, as_reasoning=True):
+                                yield ev
+                            think_buf = ""
+                        if open_buf:
+                            for ev in _emit_stream_text(open_buf, as_reasoning=False):
+                                yield ev
+                            open_buf = ""
+                    if matcher and not hit_stop_str:
+                        rem = matcher.flush()
+                        if rem:
+                            yield {
+                                "reasoning_content": rem if (parse_thinking and in_think) else None,
+                                "content": None if (parse_thinking and in_think) else rem,
+                                "finish_reason": None,
+                            }
 
                     clean_ids = self._trim_stop_tokens(raw_ids, stop_set)
                     yield {

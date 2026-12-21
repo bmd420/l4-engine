@@ -169,7 +169,38 @@ def split_thinking(text: str, started_in_thinking: bool = False) -> tuple[str | 
             reasoning = text[start_idx + len("<think>") : end_idx].strip()
             content = (text[:start_idx] + text[end_idx + len("</think>") :]).lstrip("\n")
             return (reasoning or None), content
+        reasoning = text[start_idx + len("<think>") :].strip()
+        content = text[:start_idx]
+        return (reasoning or None), content
     return None, text
+
+
+def split_thinking_ids(
+    token_ids: Sequence[int],
+    think_start_id: int | None,
+    think_end_id: int | None,
+    started_in_thinking: bool = False,
+) -> tuple[list[int], list[int], bool]:
+    """Split token IDs on <think>/<\\/think> IDs (immune to skip_special_tokens=True)."""
+    reasoning_ids: list[int] = []
+    content_ids: list[int] = []
+    in_think = started_in_thinking
+    saw_think_tok = False
+    for raw in token_ids:
+        tid = int(raw)
+        if think_start_id is not None and tid == think_start_id:
+            saw_think_tok = True
+            in_think = True
+            continue
+        if think_end_id is not None and tid == think_end_id:
+            saw_think_tok = True
+            in_think = False
+            continue
+        if in_think:
+            reasoning_ids.append(tid)
+        else:
+            content_ids.append(tid)
+    return reasoning_ids, content_ids, saw_think_tok
 
 
 class Qwen4Tokenizer:
@@ -183,6 +214,9 @@ class Qwen4Tokenizer:
     ) -> None:
         self.tokenizer = tokenizer
         self.stop_token_ids: list[int] = [int(x) for x in stop_token_ids]
+        tok_to_id = getattr(tokenizer, "token_to_id", None)
+        self.think_start_id: int | None = tok_to_id("<think>") if callable(tok_to_id) else None
+        self.think_end_id: int | None = tok_to_id("</think>") if callable(tok_to_id) else None
 
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False)
@@ -275,7 +309,7 @@ class Qwen4Tokenizer:
             enable_thinking=enable_thinking,
             preserve_thinking=preserve_thinking,
         )
-        started_in_thinking = add_generation_prompt and rendered.endswith("<think>")
+        started_in_thinking = add_generation_prompt and rendered.rstrip().endswith("<think>")
         return rendered, started_in_thinking
 
     def encode_chat(

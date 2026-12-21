@@ -165,7 +165,12 @@ def _make_handler(
                 self._send_error(HTTPStatus.BAD_REQUEST, "Negative Content-Length header")
                 return None
             if length > max_body_bytes:
-                self._send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"Request body exceeds limit ({max_body_bytes} bytes)")
+                self.close_connection = True
+                self._send_error(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    f"Request body exceeds limit ({max_body_bytes} bytes)",
+                    extra_headers={"Connection": "close"},
+                )
                 return None
             try:
                 raw = self.rfile.read(length) if length > 0 else b"{}"

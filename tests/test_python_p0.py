@@ -239,6 +239,103 @@ class TestDetokenizerAndStops(unittest.TestCase):
         self.assertTrue(started_on)
         self.assertIn("Reasoning effort is set to high.", rendered_on)
 
+    def test_thinking_special_tokens_stripped_by_detokenizer(self) -> None:
+        from l4_engine.engine import Qwen4Engine
+        from l4_engine.tokenizer import Qwen4Tokenizer
+
+        class _SpecialThinkTok(_ByteTokenizer):
+            THINK_S = 1001
+            THINK_E = 1002
+
+            def token_to_id(self, s: str):
+                if s == "<think>":
+                    return self.THINK_S
+                if s == "</think>":
+                    return self.THINK_E
+                return None
+
+            def decode(self, ids, skip_special_tokens=True):
+                raw = bytearray()
+                for tid in ids:
+                    if tid in (self._buf_special, self.THINK_S, self.THINK_E):
+                        if not skip_special_tokens:
+                            raw.extend(b"<think>" if tid == self.THINK_S else (b"</think>" if tid == self.THINK_E else b"<eos>"))
+                    else:
+                        raw.append(tid & 0xFF)
+                return raw.decode("utf-8", errors="replace")
+
+        class _SeqRunner(_MockRunner):
+            def __init__(self, out_ids):
+                self._out = out_ids
+
+            def generate(self, prompt_ids, sp, cb):
+                if cb is not None:
+                    for t in self._out:
+                        if not cb(t):
+                            break
+                return self._out, stub.StepTiming()
+
+        raw_tok = _SpecialThinkTok()
+        tpl = "{{ '<|im_start|>assistant\\n<think>\\n' }}"
+        qtok = Qwen4Tokenizer(raw_tok, tpl)
+        _, started = qtok.render_chat_prompt([{"role": "user", "content": "hi"}], reasoning_effort="high")
+        self.assertTrue(started)  # trailing newline after <think> must still be detected!
+
+        # 1. started_in_thinking=True, </think> is special=true (stripped by skip_special_tokens=True!)
+        ids_started = list(b"Step 1") + [_SpecialThinkTok.THINK_E] + list(b"\n\n42") + [248044]
+        eng = object.__new__(Qwen4Engine)
+        eng._lock = threading.Lock()
+        eng.tokenizer = qtok
+        eng.runner = _SeqRunner(ids_started)
+
+        res = eng._generate_from_ids(
+            [1], max_tokens=64, temperature=0.0, top_p=1.0, top_k=20, seed=0,
+            stop=None, stop_token_ids=None, parse_thinking=True, started_in_thinking=True,
+        )
+        self.assertEqual(res.reasoning_content, "Step 1")
+        self.assertEqual(res.text, "42")
+
+        r_chunks, c_chunks = [], []
+        for ev in eng.stream_ids([1], max_tokens=64, parse_thinking=True, started_in_thinking=True):
+            if ev.get("reasoning_content"):
+                r_chunks.append(ev["reasoning_content"])
+            if ev.get("content"):
+                c_chunks.append(ev["content"])
+        self.assertEqual("".join(r_chunks), "Step 1")
+        self.assertEqual("".join(c_chunks), "42")
+
+        # 2. started_in_thinking=False, model emits special <think>...</think> tokens
+        ids_unstarted = [_SpecialThinkTok.THINK_S] + list(b"plan") + [_SpecialThinkTok.THINK_E] + list(b"\nfinal") + [248044]
+        eng.runner = _SeqRunner(ids_unstarted)
+        res2 = eng._generate_from_ids(
+            [1], max_tokens=64, temperature=0.0, top_p=1.0, top_k=20, seed=0,
+            stop=None, stop_token_ids=None, parse_thinking=True, started_in_thinking=False,
+        )
+        self.assertEqual(res2.reasoning_content, "plan")
+        self.assertEqual(res2.text, "final")
+
+        r2, c2 = [], []
+        for ev in eng.stream_ids([1], max_tokens=64, parse_thinking=True, started_in_thinking=False):
+            if ev.get("reasoning_content"):
+                r2.append(ev["reasoning_content"])
+            if ev.get("content"):
+                c2.append(ev["content"])
+        self.assertEqual("".join(r2), "plan")
+        self.assertEqual("".join(c2), "final")
+
+        # 3. Plain-text <think>...</think> split across tokens in stream_ids (no special IDs)
+        plain_qtok = Qwen4Tokenizer(_ByteTokenizer(), tpl)
+        eng.tokenizer = plain_qtok
+        eng.runner = _SeqRunner(list(b"pre <thi") + list(b"nk>hmm</th") + list(b"ink>\nans"))
+        r3, c3 = [], []
+        for ev in eng.stream_ids([1], max_tokens=64, parse_thinking=True, started_in_thinking=False):
+            if ev.get("reasoning_content"):
+                r3.append(ev["reasoning_content"])
+            if ev.get("content"):
+                c3.append(ev["content"])
+        self.assertEqual("".join(r3), "hmm")
+        self.assertEqual("".join(c3), "pre ans")
+
 
 class TestServerHardening(unittest.TestCase):
     def setUp(self) -> None:
