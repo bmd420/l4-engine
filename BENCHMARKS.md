@@ -423,3 +423,90 @@ Zero-disk load: `91.50s (447 MB/s)` Qwen4 + `8.53s` DFlash2 (`0 B` disk); VRAM `
 | `GET /v1/models` (no auth) | `api_key` configured | **`401 Unauthorized`** | — | Bearer `hmac.compare_digest` enforced |
 | `POST /v1/chat/completions` (`temp=-1.0`) | `api_key` configured | **`400 Bad Request`** | — | Strict sampling parameter validation |
 | `POST /v1/chat/completions` (`stream=true`) | Auth + `T=0.7`, Fibonacci | **`229.79 tok/s`** (`200 OK`) | `8.000` | `prefill_ms=72.46`, `decode_ms=139.25`, exact output |
+
+---
+
+## Milestones 4A–4C: Safety Hardening, Dynamic L2 Shortlist, Adaptive Verify, Dual-Stream Commit, Prefix Caching & `sm_89` Kernels (`2026-12-21`, Live Colab L4 `sm_89`)
+
+Base commits: `1f4256f` + `f9f35b8` (`tokenizers>=0.20,<1.0` required for `0.x` `Tokenizer.encode`/`decode` API; `1.0.0` moved them to `CompiledTokenizer`). Built cleanly on Colab L4 (`nvcc 13.0.88`, `g++ 13.3.0`, driver `580.82.07`, `-arch=sm_89 -march=cascadelake`, **0 warnings**). Also added in-process runtime A/B toggles (`set_dflash2_enabled`, `set_dflash2_adaptive_verify`, `set_dflash2_shortlist`, `set_use_cuda_graph`, `has_shortlist_buffers`) so multi-variant sweeps keep weights resident in VRAM.
+
+### M4-A: Parity, Safety & Packaging Verification
+
+- **Python P0 Suite (`python3 tests/test_python_p0.py`):** **9/9 PASS** (`2.061s` on Colab L4, `2.239s` locally) — added `test_rolling_stop_holdback_no_prefix_leak` and `test_reasoning_effort_null_defaults_off`.
+- **Kernel Parity Suite (`./build/test_kernels`):** **56/56 (`16/16` suites) PASS** (added 11 M4 checks, all `cos = 0.9999986`–`1.00000000`):
+  - `bf16_small_n_prefill (64,4,2048)` / `(64,32,2048)`: `max_abs=2.3842e-07` / `4.7684e-07`, `cos=1.00000000`
+  - `fp8_swapped_tc_m{3,5,8} (256x512)`: `max_abs=4.4505e-04`–`4.8248e-04`, `cos=0.99999859`–`0.99999864`
+  - `lm_head_swapped_tc_shortlist (7,128)`: `max_abs=1.4901e-08`, `cos=1.00000000`
+  - `hc_inject_add_and_norm (M=4,8192)`: `max_abs=0.0000e+00`, `cos=1.00000000`
+  - `gdn_conv1d_prefill_par (M=64)` / `gdn_conv1d_state_par (M=64)`: `max_abs=0.0000e+00`, `cos=1.00000000`
+  - `gdn_chunk16_wy_out (M=64)` / `gdn_chunk16_wy_state (M=64)`: `max_abs=3.0518e-05` / `2.6077e-08`, `cos=1.00000000`
+  - `qsa_p0_1_wraparound (reject->M=1)`: **`max_abs=0.0000e+00`, `cos=1.00000000`** (Group 0 overwritten in Tier-1 `hot_ring[0]` by rejected `M=8` verify; monotonic `high_water_g` triggers cold spill from `host_kv`)
+  - `dflash2_selector_conf_7`: `conf_g0=0.1442 conf_s0=0.0427`
+- **HTTP Range Fault-Injection (`./build/test_http_stream`):** **PASS** (all 5 `StreamTargetKind`s, gap skip, 302 auth strip, mid-stream TCP-drop resume, spoofed `Content-Range` rejection).
+- **Wheel (`l4_engine-0.3.1-cp312-abi3-linux_x86_64.whl`):** **`1,502,682 B` (`1.5 MiB`)**, zero `torch`/`transformers`, `22,369.125 MiB` clean free VRAM.
+
+### M4-B: Cold-L2 Shootouts & "Verify -> Measure -> Keep" Rejections
+
+**1. Prefill Cold-L2 Profiler (`probes/profile_pp512.cu`, `PP512` / `PP1024`):**
+
+| Op (Cold L2) | M3C `PP512` | **M4 `PP512`** | M4 `PP1024` | Speedup / Verdict |
+| :--- | ---: | ---: | ---: | :--- |
+| `moe_gate_up` (`×40`) | `68.88 ms` | **`62.78 ms`** | `71.58 ms` | **`1.10×` (`-6.10 ms`) — KEEP** |
+| `moe_down` (`×40`) | `36.61 ms` | **`27.31 ms`** | `35.85 ms` | **`1.34×` (`-9.30 ms`) — KEEP** |
+| `moe_act` / `reduce` / `build_tasks` (`×40`) | `5.81 ms` | `5.97 ms` | `10.86 ms` | Neutral |
+| `gdn_conv1d` (`×30`) | `8.16 ms` | **`2.60 ms`** | **`3.98 ms`** | **`3.14×` (`-5.56 ms`) — KEEP** |
+| `gdn_recur` (`×30`, scalar `chunk=16` WY) | `24.45 ms` | `136.95 ms` | `273.71 ms` | **`0.18×` (REVERTED — local-mem spill + extra scalar FLOPs)** |
+| `gdn_recur` (`×30`, seq restored) | `24.45 ms` | **`25.24 ms`** | **`54.02 ms`** | Restored (`-111.7 ms` vs `chunk=16`) |
+| `fp8 8kx2k` (`×40`) | `23.95 ms` | **`12.17 ms`** | `23.77 ms` | **`1.97×` (`-11.78 ms`) — KEEP** |
+| `fp8 2kx4k` (`×40`) | `13.38 ms` | **`7.18 ms`** | `12.46 ms` | **`1.86×` (`-6.20 ms`) — KEEP** |
+| `fp8 mhc256` (`×80`) | `45.35 ms` | **`6.60 ms`** | `12.77 ms` | **`6.87×` (`-38.75 ms`) — KEEP** |
+| `bf16` small-N (`inj4x8k`+`ab32x2k`+`shg1x2k`) | `~30–35 ms` | **`6.50 ms`** | `13.18 ms` | **`~5×` — KEEP** |
+| `hc_norm 8k` (`×81`) | (unprofiled) | **`2.98 ms`** | `5.50 ms` | Accounted |
+| **Accounted Total (w/ seq GDN)** | `226.59 ms` | **`159.34 ms` (`3,213 tok/s` ceiling)** | **`243.98 ms` (`4,197 tok/s` ceiling)** | **`-67.25 ms` accounted vs M3C!** |
+
+**2. `M=8` FP8 & `lm_head` Cold-L2 / L2-Pinned Shootout (`probe_m8.cu`):**
+
+| Shape (`M=8` / `M=7`) | `swapped_tc` (`ms`, `GB/s`) | Previous Best (`ms`, `GB/s`) | Delta | Final Dispatch Decision |
+| :--- | ---: | ---: | ---: | :--- |
+| `qkv/q_proj [8192×2048]` (`×40`) | `0.1041` (`×=4.17`, `161`) | **`smem_ev=0.0774`** (`×=3.10`, `217`) | `+1.07 ms` | `smem_evict` |
+| `in_proj_z [4096×2048]` (`×30`) | `0.0580` (`×=1.74`, `145`) | **`smem_ev=0.0449`** (`×=1.35`, `187`) | `+0.39 ms` | `smem_evict` |
+| `out/o_proj [2048×4096]` (`×40`) | `0.0734` (`×=2.94`, `114`) | **`coop4=0.0493`** (`×=1.97`, `170`) | `+0.97 ms` | `coop_row` |
+| `mhc_down [256×8192]` (`×81`) | `0.1127` (`×=9.13`, `19`) | **`coop4=0.0245`** (`×=1.98`, `86`) | `+7.15 ms` | `coop_row` (4-CTA starvation avoided) |
+| **`mhc_up [8192×256]` (`×81`)** | **`0.0152`** (`×=1.23`, `138`) | `k256=0.0185` (`×=1.50`, `113`) | **`-0.27 ms`** | **`swapped_tc` (`K<=512 && N>=2048`)** |
+| `sh_gu [512×2048]` (`×80`) | `0.0319` (`×=2.56`, `33`) | **`coop4=0.0130`** (`×=1.04`, `81`) | `+1.52 ms` | `coop_row` |
+| **`sh_dn [2048×512]` (`×40`)** | **`0.0119`** (`×=0.48`, `88`) | `smem_ev=0.0126` (`×=0.50`, `83`) | **`-0.03 ms`** | **`swapped_tc` (`K<=512 && N>=2048`)** |
+| `df2_gu [6144×2048]` (`×10`) | `0.0834` (`×=0.83`, `151`) | **`smem_ev=0.0617`** (`×=0.62`, `204`) | `+0.22 ms` | `smem_evict` |
+| `df2_dn [2048×6144]` (`×5`) | `0.1119` (`×=0.56`, `112`) | **`coop4=0.0742`** (`×=0.37`, `169`) | `+0.19 ms` | `coop_row` |
+| Full 248K `lm_head` (`M=8`, cold) | `2.2095` (`230`) | **`batch_ev=2.0420`** (`249`) | `+0.17 ms` | `batch_kernel<8, true>` |
+| **16K L2 Shortlist (`M=7`, L2)** | **`0.0424`** (`791 GB/s`) | `batch_no=0.0997` (`337 GB/s`) | **`-0.0572 ms` (`2.35×`)** | **`swapped_tc<false>`** |
+
+### M4-C: End-to-End Live Colab L4 Benchmarks (After Optimal Dispatch Fix, `max_seq=8192`, `nvfp4-kv`)
+
+Zero-disk load best: `30.60s (1,335 MB/s)` Qwen4 + `2.81s` DFlash2 = `33.41s` total (`+0.0 MiB` disk).
+
+| Variant (`chunk=512`, `VRAM Used/Free`) | `paris` (`AL`, `d/v/c ms`) | `dijkstra` (`AL`, `d/v/c ms`) | `math` (`AL`, `d/v/c ms`) | `general` (`AL`, `d/v/c ms`) | `pp512_tg128` (`pp` / `tg`, `AL`) | `pp2048_tg64` (`pp` / `tg`, `AL`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `M=1` Non-Spec (`20,014 / 2,549`) | `64.84` | `65.11` | `65.01` | `64.93` | `2,329.41` / `64.27` | `2,171.62` / `60.95` |
+| Fixed `M=8`, Full 248K (`20,306 / 2,257`) | `112.06` (`3.88`, `4.99/28.90/0.52`) | `153.00` (`5.47`, `5.10/29.44/0.53`) | `126.46` (`4.44`, `5.11/29.88/0.52`) | `64.56` (`2.26`, `5.11/29.78/0.51`) | **`2,401.78`** / `219.57` (`8.00`) | `2,188.36` / `179.65` (`7.44`) |
+| **Adaptive `M*`, Full 248K (`20,326 / 2,237`)** | **`124.40`** (`3.44`, `4.83/22.21/0.49`) | **`156.82`** (`4.62`, `5.00/23.87/0.50`) | `136.13` (`3.84`, `5.00/22.93/0.49`) | `88.65` (`2.25`, `4.93/20.30/0.48`) | `2,362.08` / `211.32` (`7.65`) | `2,196.77` / `184.54` (`7.67`) |
+| **Adaptive `M*` + 16K L2 Shortlist (`20,358 / 2,205`)** | `120.81` (`2.95`, `2.53/21.34/0.60`) | `142.06` (`3.57`, `2.62/22.15/0.60`) | **`138.21`** (`3.43`, `2.62/21.92/0.60`) | **`92.06`** (`2.09`, `2.59/19.91/0.59`) | `2,308.02` / `229.75` (`7.65`) | `2,164.88` / `188.68` (`6.70`) |
+| **Fixed `M=8` + 16K L2 Shortlist (`20,338 / 2,225`)** | `102.86` (`3.26`, `2.64/28.53/0.61`) | `132.35` (`4.29`, `2.73/29.20/0.61`) | `127.91` (`4.15`, `2.74/29.59/0.61`) | `69.13` (`2.24`, `2.74/29.43/0.60`) | `2,325.39` / **`236.26`** (`8.00`) | `2,176.27` / **`203.93`** (`7.75`) |
+
+- **`chunk=1024` Prefill (Fixed/Adaptive Full, `20,418–20,428 / 2,135–2,145 MiB` free):** `pp512 = 2,385.70 tok/s` (`214.61 ms`), **`pp1024 = 2,487.07 tok/s`** (`411.73 ms`, `+27.5%` vs M3C), **`pp2048 = 2,316.25 tok/s`** (`884.19 ms`, `+24.2%` vs M3C).
+- **2-Tier Cold Spill Parity (`pp2560`, `hot=2048`):** **`[SPILL PARITY] flat vs 2tier(hot=2048) pp2560 exact=64/64`** (`pp=1,951.56`, `tg=170.95 tok/s`).
+- **vs `llama-server b13492` (`M2-E`):** `paris` **`124.40`** = **`1.36×` MTP (`91.77`)**; `dijkstra` **`156.82`** = **`1.68×` MTP (`93.52`)** / **`1.89×` DFlash (`83.18`)**; `math` **`138.21`** = **`1.37×` MTP (`100.84`)**; `pp512_tg128` **`236.26`** = **`1.90×` DFlash (`124.11`)**; `pp512` prefill **`2,401.78`** = **`1.47×` DFlash (`1,637.78`)**.
+
+### M4-D: Single-Load Wheel Verification — In-Process Toggles, Prefix Reuse, Host Checkpoint & `T=0.7` Sampling
+
+One zero-disk cold boot (`31.71s @ 1,289 MB/s` Qwen4 + `3.12s` DFlash2, `20,312 / 2,251 MiB` free, zero `torch`/`transformers`):
+
+| Check | Result | Notes |
+| :--- | :--- | :--- |
+| Toggle `DF2_full_fixed` (`489→32`) | `pp=2,572.9 tok/s`, `tg=146.38 tok/s` (`AL=5.500`) | Resident VRAM toggle, 0 re-download |
+| Toggle `DF2_full_adaptive` (`489→32`) | `pp=2,471.1 tok/s`, `tg=143.79 tok/s` (`AL=4.714`) | Resident VRAM toggle |
+| Toggle `DF2_sl_adaptive` (`489→32`) | `pp=2,402.0 tok/s`, **`tg=166.45 tok/s`** (`AL=4.714`) | `+15.8%` vs `DF2_full_adaptive` |
+| Toggle `DF2_sl_fixed` (`489→32`) | `pp=2,408.8 tok/s`, **`tg=161.85 tok/s`** (`AL=5.500`) | `+10.6%` vs `DF2_full_fixed` |
+| Toggle `M1_non_spec` (`489→32`) | `pp=2,489.6 tok/s`, `tg=64.10 tok/s` | Resident VRAM toggle |
+| **Zero-VRAM Prefix Reuse** (`485+4` tok) | `full_pp=196.53 ms` → **`inc_pp=21.43 ms` (`9.2×`)**, **`exact=32/32`** | Strict prefix match skips prefill |
+| **1-Slot Host-RAM Checkpoint** (`~72 MiB`) | `save=50.61 ms`, **`restore=17.33 ms`**, `ck_pp=22.17 ms`, **`exact=32/32`** | Bit-exact snapshot restore |
+| **`T=0.7` DFlash2 Rejection Sampling** (`dijkstra`, 128 tok) | **`tg=159.98 tok/s` (`AL=5.000`, `2.50×` `M=1`)**, `pp=481.8 tok/s` | `top_p=0.95, top_k=20, seed=42` |

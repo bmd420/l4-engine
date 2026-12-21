@@ -1,7 +1,8 @@
 # ROADMAP.md — `l4-engine` Technical Audit & L4 Speed-of-Light Plan
 
 > **Audit Baseline:** Commit `ea1598e` (Milestones 1–3C complete)  
-> **Implementation Status:** **Milestones 4A, 4B, and 4C implemented in working tree** (Python P0 unit tests `8/8` passing locally; **Colab L4 build, CUDA kernel parity, cold-L2 profiling & live benchmark verification deferred to next Colab session**).  
+> **Implementation Status:** **Milestones 4A, 4B, and 4C implemented & live-verified on Google Colab L4 (`sm_89`)** — `0` warnings, `56/56` CUDA kernel parity, `9/9` Python P0 tests, `test_http_stream` PASS, `64/64` 2-tier spill parity, `32/32` prefix-reuse & checkpoint parity, logged in `BENCHMARKS.md` (commit `1f4256f` + `f9f35b8` + post-audit fixes: reverted scalar `gdn_chunk16` dispatch, scoped `swapped_tc` to `K<=512 && N>=2048` + L2 shortlist, added in-process A/B toggles).  
+> **Remaining Optional Exact 4C Follow-Ups (Before 4D):** BF16/FP16 Tensor Core chunkwise GDN prefill (`25.2 -> ~4 ms`), `8×`-deduplicated QSA `M<=8` GQA, FA2 TC QSA prefill, CUDA Graph fork-join (`side_stream_`), contiguous weight-packing fusions, and tuning `choose_adaptive_verify_m` thresholds for `dijkstra` (`AL=4.62` vs `5.47`).  
 > **Target Silicon:** Google Colab NVIDIA L4 (`AD104`, `sm_89`, 58 SMs, `22,563 MiB` total / `22,369 MiB` clean free VRAM, `48 MiB` L2 / `33 MiB` persisting max, `264 GB/s` sustained GDDR6, `1.89 TB/s` L2, `120 TFLOPS` FP16/BF16→FP32, `240 TFLOPS` FP8→FP32, 72W TDP, 6-core Cascade Lake host / 52 GiB RAM, PCIe Gen3 `6.21 GB/s` HtoD / `13.18 GB/s` DtoH).  
 > **Priority Order:** **4A → 4B → 4C (100% Exactness First)** → **4D (Opt-In `MoE-Spec` & Next Models)**.  
 > **Operating Contract:** Every change MUST obey `AGENTS.md` ("Verify → Measure → Keep"): deterministic FP32 unit parity first, live Colab L4 cold-L2 & end-to-end measurement logged to `BENCHMARKS.md`, zero PyTorch in runtime, revert anything without a clear measured win.

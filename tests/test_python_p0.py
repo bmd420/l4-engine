@@ -220,6 +220,25 @@ class TestDetokenizerAndStops(unittest.TestCase):
         out2.append(m2.flush())
         self.assertEqual("".join(out2), "hello STAR")
 
+    def test_reasoning_effort_null_defaults_off(self) -> None:
+        from l4_engine.tokenizer import Qwen4Tokenizer, _FALLBACK_CHAT_TEMPLATE
+
+        tok = Qwen4Tokenizer(_ByteTokenizer(), _FALLBACK_CHAT_TEMPLATE)
+        rendered, started_in_thinking = tok.render_chat_prompt(
+            [{"role": "user", "content": "hi"}],
+            reasoning_effort=None,
+            enable_thinking=None,
+        )
+        self.assertFalse(started_in_thinking)
+        self.assertIn("Reasoning effort is set to off.", rendered)
+        rendered_on, started_on = tok.render_chat_prompt(
+            [{"role": "user", "content": "hi"}],
+            reasoning_effort=None,
+            enable_thinking=True,
+        )
+        self.assertTrue(started_on)
+        self.assertIn("Reasoning effort is set to high.", rendered_on)
+
 
 class TestServerHardening(unittest.TestCase):
     def setUp(self) -> None:

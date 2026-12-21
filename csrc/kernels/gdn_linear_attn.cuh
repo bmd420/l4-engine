@@ -652,17 +652,14 @@ inline void launch_gdn_layer(
         CHECK_CUDA(cudaGetLastError());
     }
 
-    // 3. Exact FP32 Gated Delta Rule recurrence (chunk=16 WY prefill for M > 16, sequential for decode/verify!)
+    // 3. Exact FP32 Gated Delta Rule recurrence.
+    // NOTE: Scalar FP32 gdn_chunk16_prefill_kernel regressed on L4 (136.95 ms vs 24.45 ms seq @ PP512)
+    // due to register/local-memory spilling and extra scalar FLOPs; keep sequential kernel until
+    // a BF16/FP16 Tensor Core chunkwise kernel replaces it.
     dim3 grid(4, 32);
-    if (M > 16 && !verify_readonly) {
-        detail::gdn_chunk16_prefill_kernel<<<grid, 128, 0, stream>>>(
-            qkv_post, dst_a, dst_b, w.A_log, w.dt_bias,
-            recurrent_state, scratch_core, M);
-    } else {
-        detail::gdn_recurrent_step_kernel<<<grid, 128, 0, stream>>>(
-            qkv_post, dst_a, dst_b, w.A_log, w.dt_bias,
-            recurrent_state, scratch_core, M, !verify_readonly);
-    }
+    detail::gdn_recurrent_step_kernel<<<grid, 128, 0, stream>>>(
+        qkv_post, dst_a, dst_b, w.A_log, w.dt_bias,
+        recurrent_state, scratch_core, M, !verify_readonly);
     CHECK_CUDA(cudaGetLastError());
 
     // 4. 1-centered GatedRMSNorm (sigmoid gate on Qwen4!) -> out_proj

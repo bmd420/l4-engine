@@ -2036,6 +2036,137 @@ void run_test_m4_kernels(Rng& rng) {
         CHECK_CUDA(cudaFree(db)); CHECK_CUDA(cudaFree(dA)); CHECK_CUDA(cudaFree(ddt));
         CHECK_CUDA(cudaFree(dst1)); CHECK_CUDA(cudaFree(dst2));
     }
+
+    // 6. P0-1 regression: Tier-1 paged NVFP4 hot-ring wraparound after rejected M=8 verify + M=1 Group-0 read
+    {
+        constexpr int HOT_G = 4, MAX_G = 8, M_PRE = 12, M_VER = 8, M_TOT = M_PRE + M_VER, BUDGET = 2;
+        std::vector<__nv_bfloat16> hq(16 * 256), hg(16 * 256), hk(M_TOT * 512), hv(M_TOT * 512);
+        for (auto& v : hq) v = rng.bf16(-0.5f, 0.5f);
+        for (auto& v : hg) v = rng.bf16(-0.5f, 0.5f);
+        for (auto& v : hk) v = rng.bf16(-0.5f, 0.5f);
+        for (auto& v : hv) v = rng.bf16(-0.5f, 0.5f);
+
+        __nv_bfloat16 *dq, *dg, *dk, *dv, *dout_flat, *dout_paged;
+        uint8_t *dkw_f, *dks_f, *dvw_f, *dvs_f;
+        NVFP4KVGroup *d_hot, *d_cstage;
+        int32_t *d_sel, *d_map;
+        float *d_pm, *d_pl, *d_po;
+        CHECK_CUDA(cudaMalloc(&dq, hq.size() * 2)); CHECK_CUDA(cudaMalloc(&dg, hg.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dk, hk.size() * 2)); CHECK_CUDA(cudaMalloc(&dv, hv.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dkw_f, M_TOT * 2 * 128)); CHECK_CUDA(cudaMalloc(&dks_f, M_TOT * 2 * 16));
+        CHECK_CUDA(cudaMalloc(&dvw_f, M_TOT * 2 * 128)); CHECK_CUDA(cudaMalloc(&dvs_f, M_TOT * 2 * 16));
+        CHECK_CUDA(cudaMalloc(&d_hot, HOT_G * sizeof(NVFP4KVGroup)));
+        CHECK_CUDA(cudaMalloc(&d_cstage, 4 * sizeof(NVFP4KVGroup)));
+        CHECK_CUDA(cudaMalloc(&d_sel, BUDGET * 4)); CHECK_CUDA(cudaMalloc(&d_map, BUDGET * 4));
+        CHECK_CUDA(cudaMalloc(&d_pm, 16 * QSA_DECODE_SPLITS * 4));
+        CHECK_CUDA(cudaMalloc(&d_pl, 16 * QSA_DECODE_SPLITS * 4));
+        CHECK_CUDA(cudaMalloc(&d_po, 16 * QSA_DECODE_SPLITS * 256 * 4));
+        CHECK_CUDA(cudaMalloc(&dout_flat, 16 * 256 * 2));
+        CHECK_CUDA(cudaMalloc(&dout_paged, 16 * 256 * 2));
+        CHECK_CUDA(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice));
+
+        // Flat KV reference holds committed tokens 0..13 (pos=13 query attends to groups {0, 2} + tail {12, 13})
+        detail::store_qsa_kv_kernel<true><<<(M_PRE + 2) * 2, 256>>>(dk, dv, dkw_f, dks_f, dvw_f, dvs_f, M_PRE + 2, 0, nullptr);
+        int32_t h_sel[BUDGET] = {0, 2};
+        CHECK_CUDA(cudaMemcpy(d_sel, h_sel, sizeof(h_sel), cudaMemcpyHostToDevice));
+        detail::qsa_flash_decode_stage1_kernel<true><<<dim3(2, QSA_DECODE_SPLITS, 1), 256>>>(
+            dq, dg, dkw_f, dks_f, dvw_f, dvs_f, d_sel, d_pm, d_pl, d_po, dout_flat,
+            M_PRE + 1, nullptr, BUDGET, QSA_DECODE_SPLITS);
+        detail::qsa_flash_decode_stage2_kernel<<<dim3(16, 1), 256>>>(
+            d_pm, d_pl, d_po, dg, dout_flat, QSA_DECODE_SPLITS);
+
+        // Two-tier paged: prefill 0..11 (groups 0..2), mirror to host backing
+        HostBuffer<NVFP4KVGroup> host_kv; host_kv.resize(MAX_G);
+        detail::store_qsa_kv_paged_kernel<<<M_PRE * 2, 256>>>(dk, dv, d_hot, HOT_G, M_PRE, 0, nullptr);
+        mirror_paged_kv_groups_to_host(d_hot, HOT_G, host_kv.data(), 0, M_PRE, 0);
+        // Rejected M=8 verify writes pos 12..19 (groups 3..4; group 4 wraps to hot_ring[0], clobbering Group 0!)
+        detail::store_qsa_kv_paged_kernel<<<M_VER * 2, 256>>>(dk + M_PRE * 512, dv + M_PRE * 512, d_hot, HOT_G, M_VER, M_PRE, nullptr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        // Accept only 1 token (pos -> 13, current group 3 < HOT_G), but monotonic high_water_g = 4 >= HOT_G!
+        const int pos_after_reject = M_PRE + 1;
+        const int high_water_g = (M_PRE + M_VER - 1) >> 2; // = 4
+        const int max_written_g = std::max(high_water_g, pos_after_reject >> 2);
+        const bool need_cold_spill = (max_written_g >= HOT_G);
+        if (!need_cold_spill) {
+            std::fprintf(stderr, "  [qsa_p0_1_wraparound] FAIL: need_cold_spill must be true when high_water_g=%d >= HOT_G=%d!\n",
+                         high_water_g, HOT_G);
+            std::exit(1);
+        }
+        const int hot_start = std::max(0, max_written_g + 1 - HOT_G); // = 1 -> Group 0 MUST come from host_kv!
+        int32_t h_map[BUDGET];
+        std::vector<NVFP4KVGroup> h_cstage;
+        for (int i = 0; i < BUDGET; ++i) {
+            int g = h_sel[i];
+            if (g >= hot_start) {
+                h_map[i] = g % HOT_G;
+            } else {
+                h_map[i] = -((int)h_cstage.size() + 1);
+                h_cstage.push_back(host_kv[g]);
+            }
+        }
+        if (h_cstage.size() != 1 || h_map[0] != -1 || h_map[1] != 2) {
+            std::fprintf(stderr, "  [qsa_p0_1_wraparound] FAIL: unexpected mapping (%d, %d), cold=%zu!\n",
+                         h_map[0], h_map[1], h_cstage.size());
+            std::exit(1);
+        }
+        CHECK_CUDA(cudaMemcpy(d_map, h_map, sizeof(h_map), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_cstage, h_cstage.data(), h_cstage.size() * sizeof(NVFP4KVGroup), cudaMemcpyHostToDevice));
+        detail::qsa_flash_decode_paged_stage1_kernel<<<dim3(2, QSA_DECODE_SPLITS, 1), 256>>>(
+            dq, dg, d_hot, HOT_G, d_cstage, d_sel, d_map, BUDGET,
+            d_pm, d_pl, d_po, dout_paged, pos_after_reject, nullptr, BUDGET, QSA_DECODE_SPLITS);
+        detail::qsa_flash_decode_stage2_kernel<<<dim3(16, 1), 256>>>(
+            d_pm, d_pl, d_po, dg, dout_paged, QSA_DECODE_SPLITS);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> got_f(16 * 256), got_p(16 * 256);
+        CHECK_CUDA(cudaMemcpy(got_f.data(), dout_flat, got_f.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_p.data(), dout_paged, got_p.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<float> ref_f(got_f.size());
+        for (size_t i = 0; i < got_f.size(); ++i) ref_f[i] = bf2f(got_f[i]);
+        report_test("qsa_p0_1_wraparound (reject->M=1)", compare_bf16(ref_f, got_p), 0.999999, 1e-4);
+
+        CHECK_CUDA(cudaFree(dq)); CHECK_CUDA(cudaFree(dg)); CHECK_CUDA(cudaFree(dk)); CHECK_CUDA(cudaFree(dv));
+        CHECK_CUDA(cudaFree(dkw_f)); CHECK_CUDA(cudaFree(dks_f)); CHECK_CUDA(cudaFree(dvw_f)); CHECK_CUDA(cudaFree(dvs_f));
+        CHECK_CUDA(cudaFree(d_hot)); CHECK_CUDA(cudaFree(d_cstage));
+        CHECK_CUDA(cudaFree(d_sel)); CHECK_CUDA(cudaFree(d_map));
+        CHECK_CUDA(cudaFree(d_pm)); CHECK_CUDA(cudaFree(d_pl)); CHECK_CUDA(cudaFree(d_po));
+        CHECK_CUDA(cudaFree(dout_flat)); CHECK_CUDA(cudaFree(dout_paged));
+    }
+
+    // 7. DFlash2 out_conf_7 check (greedy & stochastic selector walk)
+    {
+        DFlash2Weights D;
+        const int V = 32, R = 256;
+        D.pred_codebook_bf16.resize((size_t)V * R);
+        D.succ_codebook_bf16.resize((size_t)V * R);
+        for (auto& x : D.pred_codebook_bf16) x = f32_to_bf16_bits_rne(rng.uniform(-0.1f, 0.1f));
+        for (auto& x : D.succ_codebook_bf16) x = f32_to_bf16_bits_rne(rng.uniform(-0.1f, 0.1f));
+        int32_t cids[7 * 16]; float ulog[7 * 16], hsel[7 * R];
+        for (int i = 0; i < 7 * 16; ++i) { cids[i] = i % V; ulog[i] = rng.uniform(-2.0f, 2.0f); }
+        for (int i = 0; i < 7 * R; ++i) hsel[i] = rng.uniform(-0.2f, 0.2f);
+        int64_t draft_g[7], draft_s[7];
+        float conf_g[7] = {}, conf_s[7] = {}, q_probs[7 * 16] = {};
+        dflash2_selector_greedy_walk_cpu(D, 3, cids, ulog, hsel, draft_g, conf_g);
+        uint64_t srng = 123456789ULL;
+        dflash2_selector_sample_walk_cpu(D, 3, cids, ulog, hsel, 0.7f, 0.95f, 16, srng, draft_s, q_probs, conf_s);
+        bool ok = true;
+        for (int e = 0; e < 7; ++e) {
+            if (!(conf_g[e] > 0.0f && conf_g[e] <= 1.0f + 1e-6f)) ok = false;
+            if (!(conf_s[e] > 0.0f && conf_s[e] <= 1.0f + 1e-6f)) ok = false;
+            float qsum = 0.0f;
+            for (int c = 0; c < 16; ++c) qsum += q_probs[e * 16 + c];
+            if (std::fabs(qsum - 1.0f) > 1e-4f) ok = false;
+        }
+        if (!ok) {
+            std::fprintf(stderr, "  [dflash2_selector_conf_7] FAIL: invalid conf/prob range!\n");
+            std::exit(1);
+        }
+        std::printf("  [%-34s] conf_g0=%.4f conf_s0=%.4f -> PASS\n", "dflash2_selector_conf_7", conf_g[0], conf_s[0]);
+    }
 }
 
 } // namespace

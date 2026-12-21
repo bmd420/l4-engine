@@ -118,6 +118,13 @@ public:
     bool has_dflash2() const { return dflash2_enabled_; }
     bool is_paged_kv() const { return qsa_paged_active_; }
     int paged_hot_tokens() const { return qsa_hot_groups_ * 4; }
+    bool has_shortlist_buffers() const { return d_shortlist_w_ != nullptr; }
+
+    // In-process runtime A/B toggles (keep 40 GiB weights resident in VRAM across variants!)
+    void set_dflash2_enabled(bool on);
+    void set_dflash2_adaptive_verify(bool on) { opts_.dflash2_adaptive_verify = on; }
+    void set_dflash2_shortlist(bool on);
+    void set_use_cuda_graph(bool on) { opts_.use_cuda_graph = on; }
 
     // 1-slot Host-RAM prefix checkpoint (~72 MiB Host RAM, +0 MiB VRAM, < 5 ms async restore!)
     void save_prefix_checkpoint();
@@ -163,6 +170,7 @@ private:
     int active_layers_ = 40;
     int pos_ = 0;
     bool d_pos_dirty_ = true;
+    bool dflash2_loaded_ = false;
     bool dflash2_enabled_ = false;
 
     StaticVramSlab slab_;

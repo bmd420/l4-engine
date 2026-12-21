@@ -163,7 +163,7 @@ static void run_m(int M, const uint4* d_flush, size_t flush_u4, uint32_t* d_sink
         detail::gdn_conv_state_update_prefill_kernel<<<(8192 / 8 + 255) / 256, 256, 0, s>>>(d_qkv, d_cs, M, 8192);
     });
     float t_gdn_rec = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
-        detail::gdn_chunk16_prefill_kernel<<<dim3(4, 32), 128, 0, s>>>(d_qkv, d_a, d_b, d_A, d_dt, d_st, d_core, M);
+        detail::gdn_recurrent_step_kernel<<<dim3(4, 32), 128, 0, s>>>(d_qkv, d_a, d_b, d_A, d_dt, d_st, d_core, M, true);
     });
     FP8Block128Weight w8k{d_fp8_8k2k, d_sc_8k2k, 8192, 2048};
     FP8Block128Weight w2k4k{d_fp8_2k4k, d_sc_2k4k, 2048, 4096};

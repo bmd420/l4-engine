@@ -339,7 +339,7 @@ __global__ void fp8_b128_swapped_tc_m8_kernel(
     __nv_bfloat16* __restrict__ Y,           // [M, N]
     int M, int N, int K, float scale_out)
 {
-    constexpr int WARPS = 4; // 128 threads -> 64 rows of W per CTA tile
+    // 128 threads (4 warps) -> 64 rows of W per CTA tile
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane_id = tid & 31;
@@ -939,7 +939,10 @@ inline void launch_gemm_fp8_b128(
     const FP8PrefillScratch* scratch = nullptr)
 {
     if (M <= 8) {
-        if (M >= 2 && (W.N % 16 == 0) && (W.K % 128 == 0) && W.N >= 256 && W.K >= 256) {
+        // Measured cold-L2 L4 shootout (probe_m8): swapped_tc wins ONLY on small-K wide-N
+        // (mhc_up [8192x256] -0.27ms, sh_dn [2048x512] -0.03ms). For K >= 1024 or N < 2048,
+        // coop_row / smem_evict achieve full 58-SM saturation without 2-barriers/128B overhead.
+        if (M >= 2 && (W.N % 16 == 0) && (W.K % 128 == 0) && W.N >= 2048 && W.K <= 512 && W.K >= 256) {
             int grid = std::min((W.N + 63) / 64, L4_SM_COUNT * 4);
             detail::fp8_b128_swapped_tc_m8_kernel<<<grid, 128, 0, stream>>>(
                 X, W.w, W.scale_inv, Y, M, W.N, W.K, scale_out);

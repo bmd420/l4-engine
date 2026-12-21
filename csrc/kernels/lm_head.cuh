@@ -577,15 +577,13 @@ inline void launch_lm_head_fp8_batch(
         CHECK_CUDA(cudaGetLastError());
         return;
     }
-    if (M >= 2 && M <= 8 && (V % 16 == 0) && (H % 128 == 0)) {
+    // Measured L4 shootout (probe_m8):
+    //   - L2-pinned 16K shortlist (evict_first=false): swapped_tc hits 0.0424 ms (791 GB/s, 2.35x faster than batch_no!).
+    //   - Full 248K GDDR6 head (evict_first=true): batch_ev hits 2.0420 ms (249 GB/s, beats swapped_tc 2.2095 ms!).
+    if (!evict_first && M >= 2 && M <= 8 && (V % 16 == 0) && (H % 128 == 0)) {
         int grid = std::min((V + 63) / 64, L4_SM_COUNT * 4);
-        if (evict_first) {
-            detail::lm_head_fp8_swapped_tc_m8_kernel<true><<<grid, 128, 0, stream>>>(
-                X, W_fp8, W_scale, logits, M, V, H);
-        } else {
-            detail::lm_head_fp8_swapped_tc_m8_kernel<false><<<grid, 128, 0, stream>>>(
-                X, W_fp8, W_scale, logits, M, V, H);
-        }
+        detail::lm_head_fp8_swapped_tc_m8_kernel<false><<<grid, 128, 0, stream>>>(
+            X, W_fp8, W_scale, logits, M, V, H);
         CHECK_CUDA(cudaGetLastError());
         return;
     }

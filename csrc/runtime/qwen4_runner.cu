@@ -56,11 +56,6 @@ __global__ void copy_aux_hc_mean_kernel(
     dst[((size_t)m * num_slots + slot_idx) * H + d] = __float2bfloat16(sum / (float)hc_count);
 }
 
-__global__ void build_shortlist_identity_map_kernel(int32_t* map, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) map[i] = i;
-}
-
 size_t estimate_runtime_vram_bytes(
     const Qwen4Config& c, const DFlash2Config& dc, const RunnerOptions& opts,
     bool qsa_paged, int qsa_hot_groups)
@@ -165,7 +160,8 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
     opts_ = opts;
     cfg_ = Qwen4Config{};
     df_cfg_ = DFlash2Config{};
-    dflash2_enabled_ = !opts_.dflash2_dir.empty();
+    dflash2_loaded_ = !opts_.dflash2_dir.empty();
+    dflash2_enabled_ = dflash2_loaded_;
     active_layers_ = (opts_.max_layers > 0 && opts_.max_layers < cfg_.num_hidden_layers)
                          ? opts_.max_layers
                          : cfg_.num_hidden_layers;
@@ -504,6 +500,8 @@ void Qwen4Runner::release() {
         CHECK_CUDA_WARN(cudaCtxResetPersistingL2Cache());
         shortlist_pinned_ = false;
     }
+    dflash2_loaded_ = false;
+    dflash2_enabled_ = false;
     host_tables_.release();
     if (h_argmax_pinned_)  { CHECK_CUDA_WARN(cudaFreeHost(h_argmax_pinned_));  h_argmax_pinned_ = nullptr; }
     if (h_samp_ids_)       { CHECK_CUDA_WARN(cudaFreeHost(h_samp_ids_));       h_samp_ids_ = nullptr; }
@@ -534,6 +532,38 @@ void Qwen4Runner::wait_commit_stream() {
         CHECK_CUDA(cudaStreamSynchronize(commit_stream_));
         commit_in_flight_ = false;
     }
+}
+
+void Qwen4Runner::set_dflash2_enabled(bool on) {
+    if (on && !dflash2_loaded_) {
+        throw std::invalid_argument("[l4-engine] Cannot enable DFlash2: weights were not loaded.");
+    }
+    if (dflash2_enabled_ != on) {
+        wait_commit_stream();
+        dflash2_enabled_ = on;
+        reset();
+    }
+}
+
+void Qwen4Runner::set_dflash2_shortlist(bool on) {
+    if (on && !d_shortlist_w_) {
+        throw std::invalid_argument("[l4-engine] Cannot enable DFlash2 shortlist: load with dflash2_shortlist=true first.");
+    }
+    if (opts_.dflash2_shortlist == on) return;
+    wait_commit_stream();
+    if (draft_graph_exec_) { CHECK_CUDA_WARN(cudaGraphExecDestroy(draft_graph_exec_)); draft_graph_exec_ = nullptr; }
+    if (draft_graph_)      { CHECK_CUDA_WARN(cudaGraphDestroy(draft_graph_));          draft_graph_ = nullptr; }
+    opts_.dflash2_shortlist = on;
+    if (on) {
+        if (!shortlist_pinned_) init_dynamic_shortlist();
+    } else if (shortlist_pinned_ && stream_) {
+        cudaStreamAttrValue attr{};
+        attr.accessPolicyWindow.num_bytes = 0;
+        CHECK_CUDA_WARN(cudaStreamSetAttribute(stream_, cudaStreamAttributeAccessPolicyWindow, &attr));
+        CHECK_CUDA_WARN(cudaCtxResetPersistingL2Cache());
+        shortlist_pinned_ = false;
+    }
+    reset();
 }
 
 void Qwen4Runner::init_dynamic_shortlist() {
