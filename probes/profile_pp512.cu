@@ -1,13 +1,18 @@
 // probes/profile_pp512.cu
-// Standalone per-op cold-L2 profiler for Qwen4-35B-A3B prefill (M=512, M=1024) on NVIDIA L4 (sm_89).
-// Measures exact contribution of MoE gate_up, MoE act, MoE down, MoE reduce, GDN conv1d/recur,
-// FP8 block-128 dense TC GEMMs (qkv/z/out/q/o), and mHC projections.
+// Standalone per-op cold-L2 profiler for Qwen4-35B-A3B prefill (M=512, M=1024, M=2048) on NVIDIA L4 (sm_89).
+// Measures exact contribution of MoE gate_up/act/down/reduce, GDN conv1d/seq/TC-chunk32,
+// QSA baseline/FA2-TC/indexer, DFlash2 materialize_ctx_kv, FP8 block-128 dense TC GEMMs,
+// mHC projections + elementwise, and lm_head FP8 / NVFP4-28K shortlist.
 #include "core/cuda_utils.cuh"
+#include "core/dflash2_weights.hpp"
+#include "kernels/dflash2_drafter.cuh"
 #include "kernels/gdn_linear_attn.cuh"
 #include "kernels/gemm_bf16.cuh"
 #include "kernels/gemm_fp8_b128.cuh"
+#include "kernels/lm_head.cuh"
 #include "kernels/mhc.cuh"
 #include "kernels/nvfp4_moe.cuh"
+#include "kernels/qsa_sparse_attn.cuh"
 #include "kernels/rmsnorm.cuh"
 
 #include <cstdio>
@@ -165,6 +170,9 @@ static void run_m(int M, const uint4* d_flush, size_t flush_u4, uint32_t* d_sink
     float t_gdn_rec = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
         detail::gdn_recurrent_step_kernel<<<dim3(4, 32), 128, 0, s>>>(d_qkv, d_a, d_b, d_A, d_dt, d_st, d_core, M, true);
     });
+    float t_gdn_tc = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
+        detail::gdn_chunk32_tc_prefill_kernel<<<dim3(4, 32), 128, 0, s>>>(d_qkv, d_a, d_b, d_A, d_dt, d_st, d_core, M);
+    });
     FP8Block128Weight w8k{d_fp8_8k2k, d_sc_8k2k, 8192, 2048};
     FP8Block128Weight w2k4k{d_fp8_2k4k, d_sc_2k4k, 2048, 4096};
     FP8Block128Weight wmhc{d_fp8_256_8k, d_sc_256_8k, 256, 8192};
@@ -203,6 +211,111 @@ static void run_m(int M, const uint4* d_flush, size_t flush_u4, uint32_t* d_sink
     float t_hcnorm = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
         launch_rmsnorm_grouped(d_qkv, d_norm_w, d_y8k, M, 8192, 2048, true, 1e-6f, s);
     });
+    float t_hc_inj_norm = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
+        launch_hc_inject_and_norm(d_qkv, dout, d_sg, d_norm_w, d_y8k, M, 2048, 4, 1e-6f, s);
+    });
+    float t_hc_mix_mean = time_cold(2, 8, d_flush, flush_u4, d_sink, s, [&]() {
+        detail::hc_mix_mean_bf16_kernel<<<(M * 256 + 255) / 256, 256, 0, s>>>(d_qkv, d_y8k, dout, M, 2048, 4);
+    });
+
+    // QSA prefill: baseline scalar vs FA2 TC (Flat BF16 & Flat NVFP4) + Indexer (FP8 K, max_groups=2048)
+    __nv_bfloat16 *d_qq, *d_qg, *d_qout, *d_iq;
+    uint8_t *d_kk_bf, *d_vv_bf, *d_kk_w, *d_kk_s, *d_vv_w, *d_vv_s, *d_idx_k;
+    float *d_idx_ks, *d_idx_sc;
+    int32_t *d_sel_g;
+    constexpr int IDX_G = 2048, BUDGET = 512;
+    CHECK_CUDA(cudaMalloc(&d_qq, (size_t)M * 16 * 256 * 2));
+    CHECK_CUDA(cudaMalloc(&d_qg, (size_t)M * 16 * 256 * 2));
+    CHECK_CUDA(cudaMalloc(&d_qout, (size_t)M * 16 * 256 * 2));
+    CHECK_CUDA(cudaMalloc(&d_kk_bf, (size_t)M * 2 * 256 * 2));
+    CHECK_CUDA(cudaMalloc(&d_vv_bf, (size_t)M * 2 * 256 * 2));
+    CHECK_CUDA(cudaMalloc(&d_kk_w, (size_t)M * 2 * 128));
+    CHECK_CUDA(cudaMalloc(&d_kk_s, (size_t)M * 2 * 16));
+    CHECK_CUDA(cudaMalloc(&d_vv_w, (size_t)M * 2 * 128));
+    CHECK_CUDA(cudaMalloc(&d_vv_s, (size_t)M * 2 * 16));
+    CHECK_CUDA(cudaMalloc(&d_iq, (size_t)QSA_IDX_SCORE_TILE * 4 * 128 * 2));
+    CHECK_CUDA(cudaMalloc(&d_idx_k, (size_t)IDX_G * 128));
+    CHECK_CUDA(cudaMalloc(&d_idx_ks, (size_t)IDX_G * 4));
+    CHECK_CUDA(cudaMalloc(&d_idx_sc, (size_t)QSA_IDX_SCORE_TILE * IDX_G * 4));
+    CHECK_CUDA(cudaMalloc(&d_sel_g, (size_t)M * BUDGET * 4));
+    CHECK_CUDA(cudaMemset(d_qq, 0, (size_t)M * 16 * 256 * 2));
+    CHECK_CUDA(cudaMemset(d_qg, 0, (size_t)M * 16 * 256 * 2));
+    CHECK_CUDA(cudaMemset(d_kk_bf, 0, (size_t)M * 2 * 256 * 2));
+    CHECK_CUDA(cudaMemset(d_vv_bf, 0, (size_t)M * 2 * 256 * 2));
+    CHECK_CUDA(cudaMemset(d_kk_w, 0x11, (size_t)M * 2 * 128));
+    CHECK_CUDA(cudaMemset(d_kk_s, 0x38, (size_t)M * 2 * 16));
+    CHECK_CUDA(cudaMemset(d_vv_w, 0x11, (size_t)M * 2 * 128));
+    CHECK_CUDA(cudaMemset(d_vv_s, 0x38, (size_t)M * 2 * 16));
+    CHECK_CUDA(cudaMemset(d_iq, 0, (size_t)QSA_IDX_SCORE_TILE * 4 * 128 * 2));
+    CHECK_CUDA(cudaMemset(d_idx_k, 0x38, (size_t)IDX_G * 128));
+    CHECK_CUDA(cudaMemset(d_idx_ks, 0, (size_t)IDX_G * 4));
+    CHECK_CUDA(cudaMemset(d_sel_g, 0, (size_t)M * BUDGET * 4));
+
+    float t_qsa_base_bf16 = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
+        detail::qsa_flash_decode_stage1_kernel<false><<<dim3(2, 1, M), 256, 0, s>>>(
+            d_qq, d_qg, d_kk_bf, nullptr, d_vv_bf, nullptr, d_sel_g,
+            nullptr, nullptr, nullptr, d_qout, 0, nullptr, BUDGET, 1);
+    });
+    float t_qsa_fa2_bf16 = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
+        detail::qsa_fa2_tc_prefill_kernel<0><<<dim3(16, (M + 15) / 16), 128, 0, s>>>(
+            d_qq, d_qg, d_kk_bf, nullptr, d_vv_bf, nullptr, 0, d_qout, 0, M);
+    });
+    float t_qsa_fa2_nvfp4 = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
+        detail::qsa_fa2_tc_prefill_kernel<1><<<dim3(16, (M + 15) / 16), 128, 0, s>>>(
+            d_qq, d_qg, d_kk_w, d_kk_s, d_vv_w, d_vv_s, 0, d_qout, 0, M);
+    });
+    float t_qsa_idx = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
+        detail::indexer_score_and_select_radix_kernel<true><<<QSA_IDX_SCORE_TILE, 256, 0, s>>>(
+            d_iq, d_idx_k, d_idx_ks, d_idx_sc, d_sel_g,
+            QSA_IDX_SCORE_TILE, IDX_G * 4 - QSA_IDX_SCORE_TILE, nullptr, IDX_G, BUDGET);
+    });
+
+    // DFlash2 materialize_ctx_kv (fc [2048x10240] + 5x k/v [256x2048] + norm/rope/ring store)
+    __nv_bfloat16 *d_aux, *d_df_k, *d_df_v, *d_df_kr[5], *d_df_vr[5], *d_df_kn;
+    uint8_t *d_fc_w, *d_kv_w; float *d_fc_s, *d_kv_s;
+    CHECK_CUDA(cudaMalloc(&d_aux, (size_t)M * 10240 * 2));
+    CHECK_CUDA(cudaMalloc(&d_df_k, (size_t)M * 256 * 2));
+    CHECK_CUDA(cudaMalloc(&d_df_v, (size_t)M * 256 * 2));
+    CHECK_CUDA(cudaMalloc(&d_df_kn, 128 * 2));
+    CHECK_CUDA(cudaMalloc(&d_fc_w, (size_t)2048 * 10240));
+    CHECK_CUDA(cudaMalloc(&d_fc_s, (size_t)16 * 80 * 4));
+    CHECK_CUDA(cudaMalloc(&d_kv_w, (size_t)256 * 2048));
+    CHECK_CUDA(cudaMalloc(&d_kv_s, (size_t)2 * 16 * 4));
+    CHECK_CUDA(cudaMemset(d_aux, 0, (size_t)M * 10240 * 2));
+    CHECK_CUDA(cudaMemset(d_df_kn, 0, 128 * 2));
+    CHECK_CUDA(cudaMemset(d_fc_w, 0x38, (size_t)2048 * 10240));
+    CHECK_CUDA(cudaMemset(d_fc_s, 0, (size_t)16 * 80 * 4));
+    CHECK_CUDA(cudaMemset(d_kv_w, 0x38, (size_t)256 * 2048));
+    CHECK_CUDA(cudaMemset(d_kv_s, 0, (size_t)2 * 16 * 4));
+    for (int l = 0; l < 5; ++l) {
+        CHECK_CUDA(cudaMalloc(&d_df_kr[l], (size_t)2048 * 256 * 2));
+        CHECK_CUDA(cudaMalloc(&d_df_vr[l], (size_t)2048 * 256 * 2));
+    }
+    DFlash2Weights dfw;
+    dfw.is_fp8 = true;
+    dfw.fc_fp8 = {d_fc_w, d_fc_s, 2048, 10240};
+    dfw.hidden_norm = d_norm_w;
+    dfw.layers.resize(5);
+    for (int l = 0; l < 5; ++l) {
+        dfw.layers[l].k_proj_fp8 = {d_kv_w, d_kv_s, 256, 2048};
+        dfw.layers[l].v_proj_fp8 = {d_kv_w, d_kv_s, 256, 2048};
+        dfw.layers[l].k_norm = d_df_kn;
+    }
+    float t_df_mat = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
+        launch_dflash2_materialize_ctx_kv(d_aux, dfw, d_df_kr, d_df_vr, d_y2k, d_df_k, d_df_v, M, 0, s, true, &fp8_sc);
+    });
+
+    // lm_head FP8 (V=248320, M=1)
+    uint8_t* d_lm_w = nullptr; float *d_lm_s = nullptr, *d_logits = nullptr;
+    constexpr int V_FULL = 248320;
+    CHECK_CUDA(cudaMalloc(&d_lm_w, (size_t)V_FULL * 2048));
+    CHECK_CUDA(cudaMalloc(&d_lm_s, (size_t)V_FULL * 4));
+    CHECK_CUDA(cudaMalloc(&d_logits, (size_t)V_FULL * 4));
+    CHECK_CUDA(cudaMemset(d_lm_w, 0x38, (size_t)V_FULL * 2048));
+    CHECK_CUDA(cudaMemset(d_lm_s, 0, (size_t)V_FULL * 4));
+    float t_lm_m1 = time_cold(2, 6, d_flush, flush_u4, d_sink, s, [&]() {
+        launch_lm_head_fp8(dx, d_lm_w, d_lm_s, d_logits, V_FULL, 2048, s);
+    });
 
     std::printf("  build_tasks : %.4f ms (x40 = %6.2f ms)\n", t_build, t_build * 40);
     std::printf("  moe_gate_up : %.4f ms (x40 = %6.2f ms)\n", t_gu, t_gu * 40);
@@ -210,7 +323,13 @@ static void run_m(int M, const uint4* d_flush, size_t flush_u4, uint32_t* d_sink
     std::printf("  moe_down    : %.4f ms (x40 = %6.2f ms)\n", t_dn, t_dn * 40);
     std::printf("  moe_reduce  : %.4f ms (x40 = %6.2f ms)\n", t_red, t_red * 40);
     std::printf("  gdn_conv1d  : %.4f ms (x30 = %6.2f ms)\n", t_gdn_conv, t_gdn_conv * 30);
-    std::printf("  gdn_recur   : %.4f ms (x30 = %6.2f ms)\n", t_gdn_rec, t_gdn_rec * 30);
+    std::printf("  gdn_seq     : %.4f ms (x30 = %6.2f ms)\n", t_gdn_rec, t_gdn_rec * 30);
+    std::printf("  gdn_tc32    : %.4f ms (x30 = %6.2f ms)  [%.2fx vs seq]\n", t_gdn_tc, t_gdn_tc * 30, t_gdn_rec / t_gdn_tc);
+    std::printf("  qsa_base_bf : %.4f ms (x10 = %6.2f ms)\n", t_qsa_base_bf16, t_qsa_base_bf16 * 10);
+    std::printf("  qsa_fa2_bf  : %.4f ms (x10 = %6.2f ms)  [%.2fx vs base]\n", t_qsa_fa2_bf16, t_qsa_fa2_bf16 * 10, t_qsa_base_bf16 / t_qsa_fa2_bf16);
+    std::printf("  qsa_fa2_fp4 : %.4f ms (x10 = %6.2f ms)\n", t_qsa_fa2_nvfp4, t_qsa_fa2_nvfp4 * 10);
+    std::printf("  qsa_idx16   : %.4f ms (tile=16, G=2048)\n", t_qsa_idx);
+    std::printf("  df2_mat_kv  : %.4f ms (x1  = %6.2f ms)\n", t_df_mat, t_df_mat);
     std::printf("  fp8 8kx2k   : %.4f ms (x40 = %6.2f ms)\n", t_fp8_8k, t_fp8_8k * 40);
     std::printf("  fp8 2kx4k   : %.4f ms (x40 = %6.2f ms)\n", t_fp8_out, t_fp8_out * 40);
     std::printf("  fp8 mhc256  : %.4f ms (x80 = %6.2f ms)\n", t_mhc_d, t_mhc_d * 80);
@@ -218,10 +337,25 @@ static void run_m(int M, const uint4* d_flush, size_t flush_u4, uint32_t* d_sink
     std::printf("  bf16 ab32x2k: %.4f ms (x60 = %6.2f ms)\n", t_bf16_ab, t_bf16_ab * 60);
     std::printf("  bf16 shg1x2k: %.4f ms (x40 = %6.2f ms)\n", t_bf16_shg, t_bf16_shg * 40);
     std::printf("  hc_norm 8k  : %.4f ms (x81 = %6.2f ms)\n", t_hcnorm, t_hcnorm * 81);
-    double sum = (t_build + t_gu + t_act + t_dn + t_red) * 40 + (t_gdn_conv + t_gdn_rec) * 30 +
-                 (t_fp8_8k + t_fp8_out) * 40 + t_mhc_d * 80 + t_bf16_inj * 80 + t_bf16_ab * 60 +
-                 t_bf16_shg * 40 + t_hcnorm * 81;
-    std::printf("  ACCOUNTED   : %6.2f ms (%.1f tok/s ceiling from these ops)\n", sum, M / (sum / 1000.0));
+    std::printf("  hc_inj_norm : %.4f ms (x79 = %6.2f ms)\n", t_hc_inj_norm, t_hc_inj_norm * 79);
+    std::printf("  hc_mix_mean : %.4f ms (x81 = %6.2f ms)\n", t_hc_mix_mean, t_hc_mix_mean * 81);
+    std::printf("  lm_head_m1  : %.4f ms (248K FP8)\n", t_lm_m1);
+    double sum_tc = (t_build + t_gu + t_act + t_dn + t_red) * 40 + (t_gdn_conv + t_gdn_tc) * 30 +
+                    t_qsa_fa2_bf16 * 10 + t_df_mat +
+                    (t_fp8_8k + t_fp8_out) * 40 + t_mhc_d * 80 + t_bf16_inj * 80 + t_bf16_ab * 60 +
+                    t_bf16_shg * 40 + t_hc_inj_norm * 79 + t_hc_mix_mean * 81 + t_lm_m1;
+    std::printf("  ACCOUNTED(TC): %6.2f ms (%.1f tok/s ceiling from these ops)\n", sum_tc, M / (sum_tc / 1000.0));
+
+    CHECK_CUDA(cudaFree(d_lm_w)); CHECK_CUDA(cudaFree(d_lm_s)); CHECK_CUDA(cudaFree(d_logits));
+    CHECK_CUDA(cudaFree(d_aux)); CHECK_CUDA(cudaFree(d_df_k)); CHECK_CUDA(cudaFree(d_df_v));
+    CHECK_CUDA(cudaFree(d_df_kn)); CHECK_CUDA(cudaFree(d_fc_w)); CHECK_CUDA(cudaFree(d_fc_s));
+    CHECK_CUDA(cudaFree(d_kv_w)); CHECK_CUDA(cudaFree(d_kv_s));
+    for (int l = 0; l < 5; ++l) { CHECK_CUDA(cudaFree(d_df_kr[l])); CHECK_CUDA(cudaFree(d_df_vr[l])); }
+    CHECK_CUDA(cudaFree(d_qq)); CHECK_CUDA(cudaFree(d_qg)); CHECK_CUDA(cudaFree(d_qout));
+    CHECK_CUDA(cudaFree(d_kk_bf)); CHECK_CUDA(cudaFree(d_vv_bf));
+    CHECK_CUDA(cudaFree(d_kk_w)); CHECK_CUDA(cudaFree(d_kk_s)); CHECK_CUDA(cudaFree(d_vv_w)); CHECK_CUDA(cudaFree(d_vv_s));
+    CHECK_CUDA(cudaFree(d_iq)); CHECK_CUDA(cudaFree(d_idx_k)); CHECK_CUDA(cudaFree(d_idx_ks));
+    CHECK_CUDA(cudaFree(d_idx_sc)); CHECK_CUDA(cudaFree(d_sel_g));
     CHECK_CUDA(cudaFree(d_xq)); CHECK_CUDA(cudaFree(d_sx)); CHECK_CUDA(cudaFree(d_sk));
     CHECK_CUDA(cudaFree(d_bf16_w)); CHECK_CUDA(cudaFree(d_norm_w)); CHECK_CUDA(cudaFree(d_bf16_out));
 
@@ -245,6 +379,7 @@ int main() {
     CHECK_CUDA(cudaMalloc(&d_sink, 4));
     run_m(512, d_flush, flush_bytes / 16, d_sink);
     run_m(1024, d_flush, flush_bytes / 16, d_sink);
+    run_m(2048, d_flush, flush_bytes / 16, d_sink);
     CHECK_CUDA(cudaFree(d_flush)); CHECK_CUDA(cudaFree(d_sink));
     return 0;
 }

@@ -39,8 +39,16 @@ class EngineConfig:
     use_cuda_graph: bool = True
     dflash2_fp8: bool = True
     dflash2_shortlist: bool = False
+    dflash2_shortlist_nvfp4: bool = True
     dflash2_shortlist_size: int = 16384
     dflash2_adaptive_verify: bool = True
+    overlap_commit_full_head: bool = False
+    use_side_stream: bool = False
+    use_gdn_tc: bool = False
+    use_qsa_fa2: bool = True
+    moe_spec_budget: int = 0
+    moe_spec_exact_slots: int = 1
+    moe_spec_conf_thresh: float = 0.70
     max_layers: int = -1
     skip_engram: bool = False
     http_streams: int = 12
@@ -64,8 +72,16 @@ class EngineConfig:
         opts.dflash2_dir = self.dflash2 or ""
         opts.dflash2_fp8 = self.dflash2_fp8
         opts.dflash2_shortlist = self.dflash2_shortlist
+        opts.dflash2_shortlist_nvfp4 = self.dflash2_shortlist_nvfp4
         opts.dflash2_shortlist_size = self.dflash2_shortlist_size
         opts.dflash2_adaptive_verify = self.dflash2_adaptive_verify
+        opts.overlap_commit_full_head = self.overlap_commit_full_head
+        opts.use_side_stream = self.use_side_stream
+        opts.use_gdn_tc = self.use_gdn_tc
+        opts.use_qsa_fa2 = self.use_qsa_fa2
+        opts.moe_spec_budget = self.moe_spec_budget
+        opts.moe_spec_exact_slots = self.moe_spec_exact_slots
+        opts.moe_spec_conf_thresh = self.moe_spec_conf_thresh
         opts.http_streams = self.http_streams
         opts.hf_token = self.hf_token
         return opts

@@ -1,8 +1,8 @@
 # ROADMAP.md — `l4-engine` Technical Audit & L4 Speed-of-Light Plan
 
 > **Audit Baseline:** Commit `ea1598e` (Milestones 1–3C complete)  
-> **Implementation Status:** **Milestones 4A, 4B, and 4C implemented & live-verified on Google Colab L4 (`sm_89`)** — `0` warnings, `56/56` CUDA kernel parity, `9/9` Python P0 tests, `test_http_stream` PASS, `64/64` 2-tier spill parity, `32/32` prefix-reuse & checkpoint parity, logged in `BENCHMARKS.md` (commit `1f4256f` + `f9f35b8` + post-audit fixes: reverted scalar `gdn_chunk16` dispatch, scoped `swapped_tc` to `K<=512 && N>=2048` + L2 shortlist, added in-process A/B toggles).  
-> **Remaining Optional Exact 4C Follow-Ups (Before 4D):** BF16/FP16 Tensor Core chunkwise GDN prefill (`25.2 -> ~4 ms`), `8×`-deduplicated QSA `M<=8` GQA, FA2 TC QSA prefill, CUDA Graph fork-join (`side_stream_`), contiguous weight-packing fusions, and tuning `choose_adaptive_verify_m` thresholds for `dijkstra` (`AL=4.62` vs `5.47`).  
+> **Implementation Status:** **Milestones 4A, 4B, 4C, 4C.1, 4C.2, and 4D Priority 1 (`MoE-Spec`) implemented & live-verified on Google Colab L4 (`sm_89`)** — `0` warnings, **`18/18` CUDA kernel parity suites** (86 checks), **`10/10` Python P0 tests**, live Qwen4 `<think>`/`</think>` splitting verified, single-load zero-disk A/B sweep logged in `BENCHMARKS.md`.  
+> **Key Empirical Paradigm Shift (Live 4C.1/4C.2/4D-P1 Run):** Live GPU expert counters proved Qwen4-35B-A3B only activates **`29.1–33.9` unique experts/layer at `M=8`** (`19.1–24.8` under Adaptive `M*`) — NOT `~56`. At `M=8`, NVFP4 MoE reads are only `~9 ms` (~30% of verify), while **`~20 ms` (67%) of verify is dense FP8 + `lm_head` + `mHC` + GDN + QSA + launch overhead**. Future exact decode gains lie primarily in squeezing FP8 dense/mHC/draft overhead rather than deeper MoE pruning.  
 > **Target Silicon:** Google Colab NVIDIA L4 (`AD104`, `sm_89`, 58 SMs, `22,563 MiB` total / `22,369 MiB` clean free VRAM, `48 MiB` L2 / `33 MiB` persisting max, `264 GB/s` sustained GDDR6, `1.89 TB/s` L2, `120 TFLOPS` FP16/BF16→FP32, `240 TFLOPS` FP8→FP32, 72W TDP, 6-core Cascade Lake host / 52 GiB RAM, PCIe Gen3 `6.21 GB/s` HtoD / `13.18 GB/s` DtoH).  
 > **Priority Order:** **4A → 4B → 4C (100% Exactness First)** → **4D (Opt-In `MoE-Spec` & Next Models)**.  
 > **Operating Contract:** Every change MUST obey `AGENTS.md` ("Verify → Measure → Keep"): deterministic FP32 unit parity first, live Colab L4 cold-L2 & end-to-end measurement logged to `BENCHMARKS.md`, zero PyTorch in runtime, revert anything without a clear measured win.
@@ -263,18 +263,21 @@ flowchart LR
 6. **Bug fixed post-`fee2e11`: Qwen4 `<think>`/`</think>` special-token stripping (`tokenizer.py`, `engine.py`):**
    - `skip_special_tokens=True` stripped Qwen4's `"special": true` `</think>` token before `split_thinking()` / `think_buf.find("</think>")` could detect it, trapping clients in `reasoning_content` mode even after the model completed its answer. Also fixed `rendered.rstrip().endswith("<think>")`, added `<think>` open-tag detection in streaming when `started_in_thinking=False`, and added `Connection: close` on HTTP `413` responses (`server.py`).
 
-### Updated Milestone Sequence
-1. **Milestone 4C.1 (Quick Exact Wins, Highest ROI):**
-   - Online EMA calibration for `choose_adaptive_verify_m`
-   - Real frequency-ranked 12K base shortlist table (or test 4-bit ~30K L2-pinned shortlist)
-   - DFlash2 draft fusion (`QKV`, `gate_up+SwiGLU`, `DF_GQA_SPLITS=29`) + gate `commit_stream_` overlap cleanly
-   - Account for missing `53.8 ms` in `profile_pp512.cu` + `--max-chunk 2048` sweep
-2. **Milestone 4C.2 (Remaining Exact Heavy Kernels):**
-   - BF16/FP16 Tensor Core chunkwise GDN prefill (`chunk=32/64`)
-   - `8×`-deduplicated QSA `M<=8` GQA + FA2 TC QSA prefill
-   - Contiguous weight-packing fusions + CUDA Graph fork-join (`side_stream_`)
-   - Optional: native `nvidia/Qwen4-35B-A3B-NVFP4` live streaming check + `verify_qwen4_parity.py` re-check
-3. **Milestone 4D (Strictly After 4C.1, Reordered for Real Value):**
-   - **Priority 1:** Opt-in `MoE-Spec` (`--moe-spec-budget <B>`, default `0` = OFF/exact) — highest remaining decode multiplier (`~220–250 → 270–350+ tok/s` coding) with explicit side-by-side exactness/quality ablations (also test **confidence-gated `MoE-Spec`**: strict exact on Token 0 + high-confidence slots, tail-budget only slots `k >= 3`).
-   - **Priority 2:** `thinkingmachines/Inkling-2-Mini` + `DSpark` (`MXFP8` L20–23 + `AttnRes`) — validates generality of the hardened `sm_89` engine on a second frontier architecture.
-   - **Priority 3 (Deferred / Low Priority):** Experimental FP4 dense (`mHC`/`GDN`/`QSA`) — likely degraded accuracy on mHC/GDN gates for modest gain vs `MoE-Spec` + DFlash2 fusion.
+### Updated Milestone Sequence & Completion Status
+1. **Milestone 4C.1 (Quick Exact Wins) — DONE & LIVE-VERIFIED:**
+   - Online EMA calibration for `choose_adaptive_verify_m` (`t_draft_ema_*`, `t_ver_ema_[3]`).
+   - **NVFP4-28K L2-Pinned Shortlist** (`28,672` rows = `31.50 MiB <= 33 MiB` persisting L2, `0.0566 ms @ 557 GB/s`, `0.0579 ms` post-thrash; `paris +22.3%`, `dijkstra +8.4%` vs FP8-16K, `Adaptive paris 135.96 tok/s`).
+   - DFlash2 zero-duplicate packed FP8 `QKV` & `gate_up` + `dflash2_split_qkv_norm_rope` + `dflash2_swiglu_packed` + `dflash2_grouped_conv_side1_rmsnorm_res` + `DF_GQA_SPLITS=29` (58 CTAs) + gated `commit_stream_` overlap (`overlap_commit_full_head=false` default).
+   - Full `profile_pp512.cu` accounting (`M=512, 1024, 2048`) + `--max-chunk 2048` sweep.
+2. **Milestone 4C.2 (Exact Heavy Kernels) — DONE & LIVE-VERIFIED:**
+   - **BF16 TC FlashAttention-2 QSA prefill (`qsa_fa2_tc_prefill_kernel`, `use_qsa_fa2=true` default):** **`3.70×–4.74×`** speedup (`-117.65 ms` on `PP2048`), lifting live prefill to **`pp512 = 2,520.2`**, **`pp1024 = 2,846.5`**, **`pp2048 = 2,832.3 tok/s`** (`chunk=2048`, exact).
+   - **Clean Empirical Rejections (Verify → Measure → Keep):** `gdn_chunk32_tc_prefill_kernel` (`0.67–0.75×` vs sequential FP32 due to 48 KiB SMEM 1-CTA/SM limit -> `use_gdn_tc=false`); `qsa_flash_m8_dedup_stage1_kernel` (`0.61–0.92×` due to 185-reg 1-CTA/SM vs L2-resident 1.18 MiB NVFP4 KV -> dispatch reverted); CUDA Graph `side_stream_` fork-join (`+0.55–0.64 ms/step` sync overhead at `M=8` -> `use_side_stream=false`).
+3. **Milestone 4D Priority 1 (Opt-In `MoE-Spec`) — DONE & LIVE-VERIFIED:**
+   - CUDA-Graph-safe `csrc/kernels/moe_spec.cuh` (`--moe-spec-budget 0` default = OFF/exact; `0` graph recapture; Token 0 & `exact_slots` strictly exact; optional confidence-gated `exact_slots=0`; live GPU expert telemetry).
+   - **Major Finding:** Qwen4 activates only **`29.1–33.9` unique experts/layer at `M=8`** (`19.1–24.8` Adaptive), so `B=24` saves **`-1.51 to -2.40 ms/step`** (`dijkstra 166.17`, `pp512 233.34`, `pp2048 203.13 tok/s` Adaptive) while `B=32` Adaptive preserves high quality (`paris 147.58` `64/64`, `dijkstra 158.01` `158/192`). Default remains `B=0` (100% exact).
+   - **Deferred (Excluded by User Scope):** Priority 2 (`Inkling 2 Mini` + `DSpark`) and Priority 3 (Experimental FP4 Dense).
+4. **Next High-ROI Exact Targets (If Continuing Qwen4 L4 Optimization):**
+   - **Exact `M=8` Dense FP8 + `mHC` Compression (`~20 ms` = 67% of verify!):** Profile the exact 20 ms non-MoE verify breakdown; fuse contiguous Qwen4 `in_proj_qkvz` / `QSA QKV` / `shared_gate_up` + reduce `mHC` launch/bandwidth overhead (`M=1` is `66.2` vs `86.0 tok/s` roof; `M=8` non-MoE is `~20 ms` vs `~10 ms` roof!).
+   - **DFlash2 Draft Backbone (`2.54 ms` vs `0.97 ms` roof):** Profile remaining `~1.5 ms` gap inside `draft_graph` (FP8 `M=8` GEMV efficiency + host `selector_walk` / `gather_and_upload` latency).
+   - **Register-Tiled Chunk-16 BF16 TC GDN (`<=24 KiB` SMEM for 2+ CTAs/SM):** Only pursue if it beats `gdn_seq` (`23.9 / 47.7 / 111.5 ms`) in cold-L2 shootout.
+   - **Calibration of Adaptive `M*` Thresholds on `dijkstra`:** Tune expected-`AL` model (or `M=8` bias when `c_1..c_3` are high) so Adaptive matches Fixed `M=8` on coding (`150+` exact) without sacrificing `paris` (`136.0`) / `general` (`91.0`).

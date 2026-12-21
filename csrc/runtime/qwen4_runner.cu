@@ -122,6 +122,7 @@ size_t estimate_runtime_vram_bytes(
     add(MC * 256 * 4 + MC * 8 * 4 * 2 + MC * 4);
     add(MC * 8 * (1024 + 512 + 2048) * 2);
     add(MC * 8 * sizeof(MoEExpertTask) + MC * 8 * 4 * 3 + 64);
+    add(sizeof(MoESpecDeviceCfg) + 64 * sizeof(float) + 3 * sizeof(unsigned long long) + 64); // MoE-Spec cfg/mask/stats
 
     const size_t lrows = use_df ? 8 : 1;
     add(lrows * c.vocab_size * 4);
@@ -136,14 +137,20 @@ size_t estimate_runtime_vram_bytes(
         add((size_t)8 * 8192 * 2);                 // ple gn
         add((size_t)10 * 8 * 128 * 2);             // idx raw
         add((size_t)8 * 2048 * 2 * 5);             // final_mixed_8 + df_embed/x/xc/q
+        add((size_t)8 * 2560 * 2);                 // df_qkv (packed QKV)
         add((size_t)8 * 512 * 2);                  // df_coeff
         add(MC * 256 * 2 * 2);                     // df_k, df_v
         add((size_t)8 * 6144 * 2 * 2);             // df_g, df_u
+        add((size_t)8 * 12288 * 2);                // df_gu (packed gate_up)
         add((size_t)7 * 2048 * 2 + 7 * 256 * 4 + 7 * 16 * 8 + 7 * 32 * 16 * 8);
         add(8192); // device pointer tables
         if (opts.dflash2_shortlist) {
             const size_t sv = (size_t)opts.dflash2_shortlist_size;
-            add(sv * c.hidden_size);
+            if (opts.dflash2_shortlist_nvfp4) {
+                add(sv * sizeof(NVFP4ShortlistRow));
+            } else {
+                add(sv * c.hidden_size);
+            }
             add(sv * 4);
             add(sv * 4);
             add(sv * 4 * 2); // dynamic shortlist update staging (slots + toks)
@@ -177,8 +184,18 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
         opts_.max_prefill_chunk = min_chunk;
     }
     if (opts_.dflash2_shortlist) {
-        opts_.dflash2_shortlist_size = std::max(1, std::min(opts_.dflash2_shortlist_size, cfg_.vocab_size));
+        if (opts_.dflash2_shortlist_nvfp4) {
+            if (opts_.dflash2_shortlist_size == 16384) {
+                opts_.dflash2_shortlist_size = 28672; // Default NVFP4 persisting L2 budget (31.50 MiB <= 33 MiB)
+            }
+            opts_.dflash2_shortlist_size = std::max(16, std::min(opts_.dflash2_shortlist_size, std::min(28672, cfg_.vocab_size)) & ~15);
+        } else {
+            opts_.dflash2_shortlist_size = std::max(1, std::min(opts_.dflash2_shortlist_size, cfg_.vocab_size));
+        }
     }
+    t_draft_ema_shortlist_ = 2.6f;
+    t_draft_ema_full_ = 5.0f;
+    t_ver_ema_[0] = 19.9f; t_ver_ema_[1] = 23.4f; t_ver_ema_[2] = 29.5f;
 
     // Ensure max_seq_len is a multiple of 4 (QSA group size)
     opts_.max_seq_len = std::max(16, (opts_.max_seq_len + 3) & ~3);
@@ -255,9 +272,12 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
     slab_.init(slab_bytes, 0);
     CHECK_CUDA(cudaStreamCreate(&stream_));
     CHECK_CUDA(cudaStreamCreateWithFlags(&commit_stream_, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&side_stream_, cudaStreamNonBlocking));
     CHECK_CUDA(cudaEventCreate(&ev_commit0_));
     CHECK_CUDA(cudaEventCreate(&ev_commit1_));
     CHECK_CUDA(cudaEventCreateWithFlags(&ev_commit_done_, cudaEventDisableTiming));
+    CHECK_CUDA(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
+    CHECK_CUDA(cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming));
 
     logits_rows_ = dflash2_enabled_ ? 8 : 1;
     CHECK_CUDA(cudaHostAlloc(&h_argmax_pinned_, logits_rows_ * sizeof(int32_t), cudaHostAllocDefault));
@@ -373,6 +393,9 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
     s_sorted_pairs_  = slab_.alloc<int32_t>(MC * 8);
     s_sorted_wts_    = slab_.alloc<float>(MC * 8);
     s_num_tasks_     = slab_.alloc<int32_t>(1);
+    d_moe_spec_cfg_  = slab_.alloc<MoESpecDeviceCfg>(1);
+    s_moe_eff_weights_ = slab_.alloc<float>(64);
+    d_moe_spec_stats_  = slab_.alloc<unsigned long long>(3);
     s_logits_        = slab_.alloc<float>((size_t)logits_rows_ * cfg_.vocab_size);
     s_argmax_vals_   = slab_.alloc<float>((size_t)logits_rows_ * L4_SM_COUNT * 2);
     s_argmax_ids_    = slab_.alloc<int32_t>((size_t)logits_rows_ * L4_SM_COUNT * 2);
@@ -399,10 +422,12 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
         s_df_xc_         = slab_.alloc<__nv_bfloat16>((size_t)8 * 2048);
         s_df_coeff_      = slab_.alloc<__nv_bfloat16>((size_t)8 * 512);
         s_df_q_          = slab_.alloc<__nv_bfloat16>((size_t)8 * 2048);
+        s_df_qkv_        = slab_.alloc<__nv_bfloat16>((size_t)8 * 2560);
         s_df_k_          = slab_.alloc<__nv_bfloat16>(MC * 256);
         s_df_v_          = slab_.alloc<__nv_bfloat16>(MC * 256);
         s_df_g_          = slab_.alloc<__nv_bfloat16>((size_t)8 * 6144);
         s_df_u_          = slab_.alloc<__nv_bfloat16>((size_t)8 * 6144);
+        s_df_gu_         = slab_.alloc<__nv_bfloat16>((size_t)8 * 12288);
         s_df_pred_h_     = slab_.alloc<__nv_bfloat16>((size_t)7 * 2048);
         s_df_sel_h_      = slab_.alloc<float>((size_t)7 * 256);
         s_df_cand_ids_   = slab_.alloc<int32_t>((size_t)7 * 16);
@@ -424,7 +449,13 @@ void Qwen4Runner::load(const std::string& model_dir, const RunnerOptions& opts) 
 
         if (opts_.dflash2_shortlist) {
             int sv = opts_.dflash2_shortlist_size;
-            d_shortlist_w_   = slab_.alloc<uint8_t>((size_t)sv * cfg_.hidden_size);
+            if (opts_.dflash2_shortlist_nvfp4) {
+                d_shortlist_nvfp4_ = slab_.alloc<NVFP4ShortlistRow>((size_t)sv);
+                d_shortlist_w_     = nullptr;
+            } else {
+                d_shortlist_w_     = slab_.alloc<uint8_t>((size_t)sv * cfg_.hidden_size);
+                d_shortlist_nvfp4_ = nullptr;
+            }
             d_shortlist_s_   = slab_.alloc<float>(sv);
             d_shortlist_map_ = slab_.alloc<int32_t>(sv);
             d_sl_upd_slots_  = slab_.alloc<int32_t>(sv);
@@ -493,6 +524,8 @@ void Qwen4Runner::release() {
     if (ev_commit0_)        { CHECK_CUDA_WARN(cudaEventDestroy(ev_commit0_));            ev_commit0_ = nullptr; }
     if (ev_commit1_)        { CHECK_CUDA_WARN(cudaEventDestroy(ev_commit1_));            ev_commit1_ = nullptr; }
     if (ev_commit_done_)    { CHECK_CUDA_WARN(cudaEventDestroy(ev_commit_done_));        ev_commit_done_ = nullptr; }
+    if (ev_fork_)           { CHECK_CUDA_WARN(cudaEventDestroy(ev_fork_));               ev_fork_ = nullptr; }
+    if (ev_join_)           { CHECK_CUDA_WARN(cudaEventDestroy(ev_join_));               ev_join_ = nullptr; }
     if (shortlist_pinned_ && stream_) {
         cudaStreamAttrValue attr{};
         attr.accessPolicyWindow.num_bytes = 0;
@@ -522,6 +555,9 @@ void Qwen4Runner::release() {
     qsa_paged_active_ = false;
     qsa_hot_groups_ = 0;
     qsa_high_water_g_ = -1;
+    d_shortlist_w_ = nullptr;
+    d_shortlist_nvfp4_ = nullptr;
+    if (side_stream_)   { CHECK_CUDA_WARN(cudaStreamDestroy(side_stream_));   side_stream_ = nullptr; }
     if (commit_stream_) { CHECK_CUDA_WARN(cudaStreamDestroy(commit_stream_)); commit_stream_ = nullptr; }
     if (stream_)        { CHECK_CUDA_WARN(cudaStreamDestroy(stream_));        stream_ = nullptr; }
     slab_.release();
@@ -546,7 +582,7 @@ void Qwen4Runner::set_dflash2_enabled(bool on) {
 }
 
 void Qwen4Runner::set_dflash2_shortlist(bool on) {
-    if (on && !d_shortlist_w_) {
+    if (on && !has_shortlist_buffers()) {
         throw std::invalid_argument("[l4-engine] Cannot enable DFlash2 shortlist: load with dflash2_shortlist=true first.");
     }
     if (opts_.dflash2_shortlist == on) return;
@@ -566,16 +602,32 @@ void Qwen4Runner::set_dflash2_shortlist(bool on) {
     reset();
 }
 
+void Qwen4Runner::set_use_side_stream(bool on) {
+    if (opts_.use_side_stream == on) return;
+    wait_commit_stream();
+    if (decode_graph_exec_) { CHECK_CUDA_WARN(cudaGraphExecDestroy(decode_graph_exec_)); decode_graph_exec_ = nullptr; }
+    if (decode_graph_)      { CHECK_CUDA_WARN(cudaGraphDestroy(decode_graph_));          decode_graph_ = nullptr; }
+    for (int i = 0; i < 3; ++i) {
+        if (verify_graph_exec_[i]) { CHECK_CUDA_WARN(cudaGraphExecDestroy(verify_graph_exec_[i])); verify_graph_exec_[i] = nullptr; }
+        if (verify_graph_[i])      { CHECK_CUDA_WARN(cudaGraphDestroy(verify_graph_[i]));          verify_graph_[i] = nullptr; }
+    }
+    opts_.use_side_stream = on;
+}
+
 void Qwen4Runner::init_dynamic_shortlist() {
     const int sv = opts_.dflash2_shortlist_size;
     const int V = cfg_.vocab_size;
+    const bool use_nvfp4 = (opts_.dflash2_shortlist_nvfp4 && d_shortlist_nvfp4_ != nullptr);
     sl_present_.assign(V, 0);
     sl_slot_tok_.assign(sv, -1);
 
-    // 75% static frequency/BPE + Qwen4 special/control tokens (248044..248107), 25% dynamic prompt/session ring
+    // Static frequency/BPE + Qwen4 special/control tokens (248044..248107) + dynamic prompt/session ring.
+    // For NVFP4-28K (28,672): 22,528 static BPE (0..22527) + 64 control + 6,080 dynamic ring = 28,672!
     const int ctrl_start = std::min(248044, V);
     const int ctrl_count = std::min(64, std::max(0, V - ctrl_start));
-    const int base_n = std::max(0, (sv * 3) / 4 - ctrl_count);
+    const int base_n = (use_nvfp4 && sv >= 22592)
+                           ? std::min(22528, std::max(0, sv - ctrl_count))
+                           : std::max(0, (sv * 3) / 4 - ctrl_count);
     sl_static_end_ = std::min(sv, base_n + ctrl_count);
     sl_ring_cursor_ = sl_static_end_;
 
@@ -612,19 +664,29 @@ void Qwen4Runner::init_dynamic_shortlist() {
 
     CHECK_CUDA(cudaMemcpyAsync(d_sl_upd_slots_, h_slots.data(), h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHECK_CUDA(cudaMemcpyAsync(d_sl_upd_toks_,  h_toks.data(),  h_toks.size() * sizeof(int32_t),  cudaMemcpyHostToDevice, stream_));
-    launch_scatter_shortlist_rows(
-        weights_.lm_head_fp8_w, weights_.lm_head_fp8_scale,
-        d_shortlist_w_, d_shortlist_s_, d_shortlist_map_,
-        d_sl_upd_slots_, d_sl_upd_toks_, (int)h_slots.size(), cfg_.hidden_size, stream_);
+    if (use_nvfp4) {
+        launch_scatter_shortlist_rows_nvfp4(
+            weights_.lm_head_fp8_w, weights_.lm_head_fp8_scale,
+            d_shortlist_nvfp4_, d_shortlist_s_, d_shortlist_map_,
+            d_sl_upd_slots_, d_sl_upd_toks_, (int)h_slots.size(), cfg_.hidden_size, stream_);
+    } else {
+        launch_scatter_shortlist_rows(
+            weights_.lm_head_fp8_w, weights_.lm_head_fp8_scale,
+            d_shortlist_w_, d_shortlist_s_, d_shortlist_map_,
+            d_sl_upd_slots_, d_sl_upd_toks_, (int)h_slots.size(), cfg_.hidden_size, stream_);
+    }
     CHECK_CUDA(cudaStreamSynchronize(stream_));
 
-    const size_t sl_bytes = (size_t)sv * cfg_.hidden_size;
+    void* pin_base = use_nvfp4 ? (void*)d_shortlist_nvfp4_ : (void*)d_shortlist_w_;
+    const size_t sl_bytes = use_nvfp4
+                                ? ((size_t)sv * sizeof(NVFP4ShortlistRow))
+                                : ((size_t)sv * cfg_.hidden_size);
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
     size_t pin_bytes = std::min(sl_bytes, (size_t)prop.persistingL2CacheMaxSize);
     CHECK_CUDA(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pin_bytes));
     cudaStreamAttrValue attr{};
-    attr.accessPolicyWindow.base_ptr = (void*)d_shortlist_w_;
+    attr.accessPolicyWindow.base_ptr = pin_base;
     attr.accessPolicyWindow.num_bytes = pin_bytes;
     attr.accessPolicyWindow.hitRatio = 1.0f;
     attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
@@ -632,14 +694,16 @@ void Qwen4Runner::init_dynamic_shortlist() {
     CHECK_CUDA(cudaStreamSetAttribute(stream_, cudaStreamAttributeAccessPolicyWindow, &attr));
     shortlist_pinned_ = true;
     if (opts_.verbose) {
-        std::printf("[runner] L2-pinned Dynamic+Freq FP8 Shortlist: %d rows (%d static + %d dynamic ring, %.2f MiB persisting L2)\n",
+        std::printf("[runner] L2-pinned Dynamic+Freq %s Shortlist: %d rows (%d static + %d dynamic ring, %.2f MiB persisting L2)\n",
+                    use_nvfp4 ? "NVFP4" : "FP8",
                     sv, sl_static_end_, sv - sl_static_end_, pin_bytes / 1048576.0);
         std::fflush(stdout);
     }
 }
 
 void Qwen4Runner::update_shortlist_tokens(const int64_t* toks, int n) {
-    if (!opts_.dflash2_shortlist || !d_shortlist_w_ || n <= 0) return;
+    if (!opts_.dflash2_shortlist || !has_shortlist_buffers() || n <= 0) return;
+    const bool use_nvfp4 = (opts_.dflash2_shortlist_nvfp4 && d_shortlist_nvfp4_ != nullptr);
     const int sv = opts_.dflash2_shortlist_size;
     const int ring_len = sv - sl_static_end_;
     if (ring_len <= 0) return;
@@ -665,10 +729,17 @@ void Qwen4Runner::update_shortlist_tokens(const int64_t* toks, int n) {
     if (upd_slots.empty()) return;
     CHECK_CUDA(cudaMemcpyAsync(d_sl_upd_slots_, upd_slots.data(), upd_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHECK_CUDA(cudaMemcpyAsync(d_sl_upd_toks_,  upd_toks.data(),  upd_toks.size() * sizeof(int32_t),  cudaMemcpyHostToDevice, stream_));
-    launch_scatter_shortlist_rows(
-        weights_.lm_head_fp8_w, weights_.lm_head_fp8_scale,
-        d_shortlist_w_, d_shortlist_s_, d_shortlist_map_,
-        d_sl_upd_slots_, d_sl_upd_toks_, (int)upd_slots.size(), cfg_.hidden_size, stream_);
+    if (use_nvfp4) {
+        launch_scatter_shortlist_rows_nvfp4(
+            weights_.lm_head_fp8_w, weights_.lm_head_fp8_scale,
+            d_shortlist_nvfp4_, d_shortlist_s_, d_shortlist_map_,
+            d_sl_upd_slots_, d_sl_upd_toks_, (int)upd_slots.size(), cfg_.hidden_size, stream_);
+    } else {
+        launch_scatter_shortlist_rows(
+            weights_.lm_head_fp8_w, weights_.lm_head_fp8_scale,
+            d_shortlist_w_, d_shortlist_s_, d_shortlist_map_,
+            d_sl_upd_slots_, d_sl_upd_toks_, (int)upd_slots.size(), cfg_.hidden_size, stream_);
+    }
 }
 
 void Qwen4Runner::save_prefix_checkpoint() {
@@ -932,7 +1003,11 @@ void Qwen4Runner::forward_chunk(
                 M, pos_, opts_.max_seq_len,
                 cfg_.indexer_budget / cfg_.indexer_compress_ratio,
                 cfg_.rotary_dim(), cfg_.rope_theta, cfg_.rms_norm_eps, stream_,
-                opts_.fp8_tc_prefill, d_pos_ptr, verify_readonly, save_idx, &fp8_sc);
+                opts_.fp8_tc_prefill, d_pos_ptr, verify_readonly, save_idx, &fp8_sc,
+                opts_.use_side_stream ? side_stream_ : nullptr,
+                opts_.use_side_stream ? ev_fork_ : nullptr,
+                opts_.use_side_stream ? ev_join_ : nullptr,
+                opts_.use_qsa_fa2);
             ++full_idx;
         } else {
             __nv_bfloat16* sc_z    = s_bank1_;
@@ -947,7 +1022,11 @@ void Qwen4Runner::forward_chunk(
                 verify_readonly ? (s_ver_gdn_post_ + (size_t)lin_idx * 8 * 8192) : nullptr,
                 verify_readonly ? (s_ver_gdn_a_    + (size_t)lin_idx * 8 * 32)   : nullptr,
                 verify_readonly ? (s_ver_gdn_b_    + (size_t)lin_idx * 8 * 32)   : nullptr,
-                &fp8_sc, s_bank2_);
+                &fp8_sc, s_bank2_,
+                opts_.use_side_stream ? side_stream_ : nullptr,
+                opts_.use_side_stream ? ev_fork_ : nullptr,
+                opts_.use_side_stream ? ev_join_ : nullptr,
+                opts_.use_gdn_tc);
             ++lin_idx;
         }
 
@@ -971,7 +1050,10 @@ void Qwen4Runner::forward_chunk(
             s_shared_gate_, sc_shg, sc_shu, sc_sho,
             s_pair_gu_, s_pair_inter_, s_pair_down_,
             s_moe_tasks_, s_sorted_toks_, s_sorted_pairs_, s_sorted_wts_, s_num_tasks_,
-            M, cfg_.norm_topk_prob, stream_, opts_.fp8_tc_prefill, &fp8_sc);
+            M, cfg_.norm_topk_prob, stream_, opts_.fp8_tc_prefill, &fp8_sc,
+            verify_readonly ? d_moe_spec_cfg_ : nullptr,
+            verify_readonly ? s_moe_eff_weights_ : nullptr,
+            verify_readonly ? d_moe_spec_stats_ : nullptr);
 
         bool can_fuse_next = (l + 1 < active_layers_) &&
                              !(weights_.layers[l + 1].has_ple && !opts_.skip_engram) &&
@@ -1112,10 +1194,16 @@ void Qwen4Runner::build_and_launch_draft_graph(const int64_t* blk_ids) {
             s_df_embed_, dflash2_, df_k_rings_.data(), df_v_rings_.data(),
             s_df_x_, s_df_xc_, s_df_coeff_, s_df_q_, s_df_k_, s_df_v_,
             s_df_g_, s_df_u_, s_df_pred_h_, 0, stream_,
-            s_qsa_part_m_, s_qsa_part_l_, s_qsa_part_o_, d_pos_);
+            s_qsa_part_m_, s_qsa_part_l_, s_qsa_part_o_, d_pos_,
+            s_df_qkv_, s_df_gu_);
         if (opts_.dflash2_shortlist) {
-            launch_lm_head_fp8_batch(s_df_pred_h_, d_shortlist_w_, d_shortlist_s_,
-                                     s_logits_, 7, sv, cfg_.hidden_size, stream_, /*evict_first=*/false);
+            if (opts_.dflash2_shortlist_nvfp4 && d_shortlist_nvfp4_ != nullptr) {
+                launch_lm_head_nvfp4_batch(s_df_pred_h_, d_shortlist_nvfp4_, d_shortlist_s_,
+                                           s_logits_, 7, sv, cfg_.hidden_size, stream_);
+            } else {
+                launch_lm_head_fp8_batch(s_df_pred_h_, d_shortlist_w_, d_shortlist_s_,
+                                         s_logits_, 7, sv, cfg_.hidden_size, stream_, /*evict_first=*/false);
+            }
             launch_topk_logits_batch(s_logits_, d_shortlist_map_, s_df_cand_ids_, s_df_cand_vals_,
                                      7, sv, 16, stream_, s_df_tk_ids_, s_df_tk_vals_);
         } else {
@@ -1419,10 +1507,14 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
 
     int spec_steps = 0, spec_accepted = 0;
     double draft_ms_tot = 0.0, verify_ms_tot = 0.0, commit_ms_tot = 0.0;
+    if (d_moe_spec_stats_) {
+        CHECK_CUDA(cudaMemsetAsync(d_moe_spec_stats_, 0, 3 * sizeof(unsigned long long), stream_));
+    }
     int64_t blk_ids[8];
     int64_t draft_7[7];
     float draft_conf[7];
     float draft_q[7 * 16];
+    MoESpecDeviceCfg h_ms{};
     const int sv = opts_.dflash2_shortlist_size;
     float alpha_ema = 0.85f; // online acceptance calibration for adaptive M* in {3, 5, 8}
 
@@ -1443,8 +1535,8 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
             if (max_m >= 3) return 3;
             return 1;
         }
-        const float t_draft = opts_.dflash2_shortlist ? 2.1f : 4.3f;
-        const float t_ver[3] = {16.0f, 21.5f, 29.0f}; // Calibrated L4 verify ms for M in {3, 5, 8}
+        const float t_draft = opts_.dflash2_shortlist ? t_draft_ema_shortlist_ : t_draft_ema_full_;
+        const float t_ver[3] = {t_ver_ema_[0], t_ver_ema_[1], t_ver_ema_[2]}; // Online EMA calibrated L4 verify ms for M in {3, 5, 8}
         int best_m = 8;
         float best_rate = -1.0f;
         for (int ci = 0; ci < 3; ++ci) {
@@ -1495,8 +1587,12 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
             continue;
         }
 
-        // --- A. DFlash2 parallel 7-token draft pass (overlaps with commit_stream_ GDDR6 writes!) ---
+        // --- A. DFlash2 parallel 7-token draft pass ---
+        // Overlap commit_stream_ GDDR6 writes ONLY when L2-pinned shortlist is active (eliminates Full 248K contention!).
         auto d0 = std::chrono::steady_clock::now();
+        if (commit_in_flight_ && !opts_.dflash2_shortlist && !opts_.overlap_commit_full_head) {
+            CHECK_CUDA(cudaStreamWaitEvent(stream_, ev_commit_done_, 0));
+        }
         blk_ids[0] = (int64_t)next_tok;
         for (int k = 1; k < 8; ++k) blk_ids[k] = df_cfg_.mask_token_id;
         if (opts_.dflash2_shortlist) {
@@ -1511,10 +1607,16 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
                 s_df_embed_, dflash2_, df_k_rings_.data(), df_v_rings_.data(),
                 s_df_x_, s_df_xc_, s_df_coeff_, s_df_q_, s_df_k_, s_df_v_,
                 s_df_g_, s_df_u_, s_df_pred_h_, pos_, stream_,
-                s_qsa_part_m_, s_qsa_part_l_, s_qsa_part_o_);
+                s_qsa_part_m_, s_qsa_part_l_, s_qsa_part_o_, nullptr,
+                s_df_qkv_, s_df_gu_);
             if (opts_.dflash2_shortlist) {
-                launch_lm_head_fp8_batch(s_df_pred_h_, d_shortlist_w_, d_shortlist_s_,
-                                         s_logits_, 7, sv, cfg_.hidden_size, stream_, /*evict_first=*/false);
+                if (opts_.dflash2_shortlist_nvfp4 && d_shortlist_nvfp4_ != nullptr) {
+                    launch_lm_head_nvfp4_batch(s_df_pred_h_, d_shortlist_nvfp4_, d_shortlist_s_,
+                                               s_logits_, 7, sv, cfg_.hidden_size, stream_);
+                } else {
+                    launch_lm_head_fp8_batch(s_df_pred_h_, d_shortlist_w_, d_shortlist_s_,
+                                             s_logits_, 7, sv, cfg_.hidden_size, stream_, /*evict_first=*/false);
+                }
                 launch_topk_logits_batch(s_logits_, d_shortlist_map_, s_df_cand_ids_, s_df_cand_vals_,
                                          7, sv, 16, stream_, s_df_tk_ids_, s_df_tk_vals_);
             } else {
@@ -1544,12 +1646,38 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
         for (int k = 0; k < 7; ++k) blk_ids[k + 1] = draft_7[k];
         const int verify_m = choose_adaptive_verify_m(draft_conf, rem_seq);
         auto d1 = std::chrono::steady_clock::now();
-        draft_ms_tot += std::chrono::duration<double, std::milli>(d1 - d0).count();
+        double draft_step_ms = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        draft_ms_tot += draft_step_ms;
+        {
+            float clamped_d = std::min(20.0f, std::max(0.5f, (float)draft_step_ms));
+            float& d_ema = opts_.dflash2_shortlist ? t_draft_ema_shortlist_ : t_draft_ema_full_;
+            d_ema = 0.85f * d_ema + 0.15f * clamped_d;
+        }
 
         // --- B. Target M* in {3, 5, 8} read-only verify pass (wait on async commit_stream_ first!) ---
         auto v0 = std::chrono::steady_clock::now();
         if (commit_in_flight_) {
             CHECK_CUDA(cudaStreamWaitEvent(stream_, ev_commit_done_, 0));
+        }
+        // Upload 40-byte MoE-Spec device config async (CUDA-Graph safe, 0 recapture, budget=0 -> 100% exact!)
+        if (d_moe_spec_cfg_) {
+            h_ms = MoESpecDeviceCfg{};
+            h_ms.budget = opts_.moe_spec_budget;
+            h_ms.slot_weight[0] = 1.0f;
+            float p_cum = 1.0f;
+            int auto_exact = 1;
+            for (int k = 1; k < verify_m; ++k) {
+                p_cum *= std::min(1.0f, std::max(0.0f, alpha_ema * draft_conf[k - 1]));
+                h_ms.slot_weight[k] = std::max(0.05f, p_cum);
+                if (opts_.moe_spec_exact_slots == 0 && p_cum >= opts_.moe_spec_conf_thresh) {
+                    auto_exact = k + 1;
+                }
+            }
+            for (int k = verify_m; k < 8; ++k) h_ms.slot_weight[k] = 0.0f;
+            h_ms.exact_slots = (opts_.moe_spec_exact_slots > 0)
+                                   ? std::min(verify_m, opts_.moe_spec_exact_slots)
+                                   : auto_exact;
+            CHECK_CUDA(cudaMemcpyAsync(d_moe_spec_cfg_, &h_ms, sizeof(MoESpecDeviceCfg), cudaMemcpyHostToDevice, stream_));
         }
         bool can_graph_ver = opts_.use_cuda_graph && active_layers_ == cfg_.num_hidden_layers &&
                              (verify_m == 3 || verify_m == 5 || verify_m == 8) &&
@@ -1568,7 +1696,13 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
         CHECK_CUDA(cudaStreamSynchronize(stream_));
         flush_pending_commit_timing();
         auto v1 = std::chrono::steady_clock::now();
-        verify_ms_tot += std::chrono::duration<double, std::milli>(v1 - v0).count();
+        double verify_step_ms = std::chrono::duration<double, std::milli>(v1 - v0).count();
+        verify_ms_tot += verify_step_ms;
+        if (verify_m == 3 || verify_m == 5 || verify_m == 8) {
+            int vi = (verify_m == 3) ? 0 : ((verify_m == 5) ? 1 : 2);
+            float clamped_v = std::min(80.0f, std::max(5.0f, (float)verify_step_ms));
+            t_ver_ema_[vi] = 0.85f * t_ver_ema_[vi] + 0.15f * clamped_v;
+        }
 
         int accepted = 1;
         int32_t bonus_tok = 0;
@@ -1695,6 +1829,14 @@ std::vector<int64_t> Qwen4Runner::generate_greedy_dflash2(
         timing->spec_draft_ms = draft_ms_tot;
         timing->spec_verify_ms = verify_ms_tot;
         timing->spec_commit_ms = commit_ms_tot;
+        if (d_moe_spec_stats_ && spec_steps > 0) {
+            unsigned long long h_ms_stats[3] = {0, 0, 0};
+            CHECK_CUDA(cudaMemcpy(h_ms_stats, d_moe_spec_stats_, sizeof(h_ms_stats), cudaMemcpyDeviceToHost));
+            if (h_ms_stats[2] > 0) {
+                timing->moe_spec_avg_active_experts = (double)h_ms_stats[0] / (double)h_ms_stats[2];
+                timing->moe_spec_avg_total_experts  = (double)h_ms_stats[1] / (double)h_ms_stats[2];
+            }
+        }
         size_t fb = 0, tb = 0; CHECK_CU(cuMemGetInfo(&fb, &tb));
         timing->vram_free_mib = fb / 1048576; timing->vram_used_mib = (tb - fb) / 1048576;
     }

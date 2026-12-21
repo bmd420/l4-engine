@@ -13,14 +13,9 @@
 #include "../core/qwen4_weights.hpp"
 #include "gemm_bf16.cuh"
 #include "gemm_fp8_b128.cuh"
+#include "moe_spec.cuh"
 
 namespace l4 {
-
-struct MoEExpertTask {
-    int expert_id;
-    int pair_offset;
-    int num_tokens; // 1..32 (1..8 verify, 1..32 prefill)
-};
 
 namespace detail {
 
@@ -799,13 +794,16 @@ __global__ void moe_gate_up_act_prefill_kernel(
     reinterpret_cast<uint4*>(inter)[idx8] = ov;
 }
 
-// Vectorized (uint4 = 8 BF16s/thread) 8-expert + gated shared expert reduction
+// Vectorized (uint4 = 8 BF16s/thread) 8-expert + gated shared expert reduction.
+// When `eff_pair_weights != nullptr` (MoE-Spec active), skips pruned slots (eff_pair_weights == 0.0f)
+// so uncomputed pair_down rows are never read (zero stale reads, zero cudaMemset!).
 __global__ void moe_reduce_prefill_kernel(
     const __nv_bfloat16* __restrict__ pair_down,
     const __nv_bfloat16* __restrict__ shared_out,
     const float* __restrict__ shared_gate_logit,
     __nv_bfloat16* __restrict__ out,
-    int M, int H)
+    int M, int H,
+    const float* __restrict__ eff_pair_weights = nullptr)
 {
     const int idx8 = blockIdx.x * blockDim.x + threadIdx.x;
     const int h8 = H >> 3;
@@ -825,6 +823,7 @@ __global__ void moe_reduce_prefill_kernel(
     }
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
+        if (eff_pair_weights != nullptr && eff_pair_weights[(size_t)m * 8 + k] == 0.0f) continue;
         uint4 pv = reinterpret_cast<const uint4*>(pair_down)[((size_t)m * 8 + k) * h8 + c8];
         const __nv_bfloat162* pp = reinterpret_cast<const __nv_bfloat162*>(&pv);
         #pragma unroll
@@ -871,7 +870,10 @@ inline void launch_moe_layer(
     int M, bool norm_topk_prob,
     cudaStream_t stream,
     bool use_fp8_tc = true,
-    const FP8PrefillScratch* fp8_scratch = nullptr)
+    const FP8PrefillScratch* fp8_scratch = nullptr,
+    const MoESpecDeviceCfg* d_moe_spec_cfg = nullptr,
+    float* scratch_eff_weights = nullptr,
+    unsigned long long* d_moe_spec_stats = nullptr)
 {
     // 1. Shared expert + scalar gate logit
     launch_gemm_bf16_f32out(x, w.shared_gate_w, scratch_shared_gate_logit, M, 1, 2048, stream);
@@ -902,11 +904,22 @@ inline void launch_moe_layer(
         CHECK_CUDA(cudaGetLastError());
     } else if (M <= 8) {
         // Expert-coalesced speculative-verify fast path: each unique expert loaded ONCE via L2::evict_first!
-        detail::build_moe_tasks_kernel<<<1, 256, 0, stream>>>(
-            scratch_topk_ids, scratch_topk_weights,
-            scratch_tasks, scratch_sorted_toks, scratch_sorted_pairs, scratch_sorted_weights,
-            scratch_num_tasks, M, 8);
-        CHECK_CUDA(cudaGetLastError());
+        // When d_moe_spec_cfg != nullptr, uses CUDA-Graph-safe build_moe_tasks_spec_kernel (exact when budget == 0).
+        const float* reduce_mask = nullptr;
+        if (d_moe_spec_cfg != nullptr && scratch_eff_weights != nullptr) {
+            detail::build_moe_tasks_spec_kernel<<<1, 256, 0, stream>>>(
+                scratch_topk_ids, scratch_topk_weights, d_moe_spec_cfg,
+                scratch_tasks, scratch_sorted_toks, scratch_sorted_pairs, scratch_sorted_weights,
+                scratch_eff_weights, scratch_num_tasks, d_moe_spec_stats, M, 8);
+            CHECK_CUDA(cudaGetLastError());
+            reduce_mask = scratch_eff_weights;
+        } else {
+            detail::build_moe_tasks_kernel<<<1, 256, 0, stream>>>(
+                scratch_topk_ids, scratch_topk_weights,
+                scratch_tasks, scratch_sorted_toks, scratch_sorted_pairs, scratch_sorted_weights,
+                scratch_num_tasks, M, 8);
+            CHECK_CUDA(cudaGetLastError());
+        }
 
         detail::nvfp4_moe_gate_up_silu_coal_kernel<<<L4_SM_COUNT * 2, 256, 0, stream>>>(
             x, w.experts.gate_up_w, w.experts.gate_up_s, w.experts.gate_up_s2,
@@ -922,7 +935,7 @@ inline void launch_moe_layer(
 
         int n_out8 = M * (2048 >> 3);
         detail::moe_reduce_prefill_kernel<<<(n_out8 + 255) / 256, 256, 0, stream>>>(
-            scratch_pair_down, scratch_shared_out, scratch_shared_gate_logit, out, M, 2048);
+            scratch_pair_down, scratch_shared_out, scratch_shared_gate_logit, out, M, 2048, reduce_mask);
         CHECK_CUDA(cudaGetLastError());
     } else {
         // Prefill: double-buffered MT=32 K_TILE=128 SMEM (17 KiB -> 4 CTAs/SM = 232 CTAs!)

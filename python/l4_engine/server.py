@@ -165,6 +165,11 @@ def _make_handler(
                 self._send_error(HTTPStatus.BAD_REQUEST, "Negative Content-Length header")
                 return None
             if length > max_body_bytes:
+                if length <= 65536:
+                    try:
+                        self.rfile.read(length)
+                    except OSError:
+                        pass
                 self.close_connection = True
                 self._send_error(
                     HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -565,6 +570,9 @@ def main() -> None:
     p.add_argument("--max-chunk", type=int, default=512)
     p.add_argument("--nvfp4-kv", action="store_true")
     p.add_argument("--kv-vram-tokens", type=int, default=0)
+    p.add_argument("--moe-spec-budget", type=int, default=0, help="Opt-in MoE-Spec max unique experts/layer during verify (0=OFF/exact)")
+    p.add_argument("--moe-spec-exact-slots", type=int, default=1, help="Fixed exact prefix slots (>=1) or 0 for auto confidence-gated")
+    p.add_argument("--moe-spec-conf-thresh", type=float, default=0.70, help="Cumulative confidence threshold when --moe-spec-exact-slots=0")
     p.add_argument("--http-streams", type=int, default=12)
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args()
@@ -576,6 +584,9 @@ def main() -> None:
         max_prefill_chunk=args.max_chunk,
         nvfp4_kv=args.nvfp4_kv,
         kv_vram_tokens=args.kv_vram_tokens,
+        moe_spec_budget=args.moe_spec_budget,
+        moe_spec_exact_slots=args.moe_spec_exact_slots,
+        moe_spec_conf_thresh=args.moe_spec_conf_thresh,
         http_streams=args.http_streams,
         hf_token=os.environ.get("HF_TOKEN", ""),
         verbose=not args.quiet,

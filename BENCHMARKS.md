@@ -510,3 +510,88 @@ One zero-disk cold boot (`31.71s @ 1,289 MB/s` Qwen4 + `3.12s` DFlash2, `20,312 
 | **Zero-VRAM Prefix Reuse** (`485+4` tok) | `full_pp=196.53 ms` → **`inc_pp=21.43 ms` (`9.2×`)**, **`exact=32/32`** | Strict prefix match skips prefill |
 | **1-Slot Host-RAM Checkpoint** (`~72 MiB`) | `save=50.61 ms`, **`restore=17.33 ms`**, `ck_pp=22.17 ms`, **`exact=32/32`** | Bit-exact snapshot restore |
 | **`T=0.7` DFlash2 Rejection Sampling** (`dijkstra`, 128 tok) | **`tg=159.98 tok/s` (`AL=5.000`, `2.50×` `M=1`)**, `pp=481.8 tok/s` | `top_p=0.95, top_k=20, seed=42` |
+
+---
+
+## Milestones 4C.1, 4C.2 & 4D-P1 (`MoE-Spec`) — Verified on Live Colab L4 (`sm_89`)
+
+**Date:** 2026-12-21 | **Base:** `39c7841` (working tree: merged Track A 4C.1/4C.2 + Track B 4D-P1 `MoE-Spec`) | **Toolchain:** CUDA `13.0.88`, `g++ 13.3.0`, `-arch=sm_89 -march=cascadelake` (**0 warnings**) | **Wheel:** `l4_engine-0.3.1-cp312-abi3-linux_x86_64.whl` (`1,629,771 B` / `1.55 MiB`, zero `torch`/`transformers`, `22,369.125 MiB` clean free VRAM).
+
+### 1. Deterministic Unit Parity (`task-673`)
+- **`python3 tests/test_python_p0.py`:** **`10/10` PASS** (`2.062s` on Colab L4, `2.204s` on Windows) — includes `test_thinking_special_tokens_stripped_by_detokenizer` and HTTP `413` small-body drain + `Connection: close` fix.
+- **`./build/test_kernels`:** **`ALL 18 KERNEL PARITY SUITES PASSED!`** (86 individual FP32 checks, 0 spills on all new kernels):
+
+| New 4C.1 / 4C.2 / 4D-P1 Kernel Check | Register / SMEM Footprint | Parity Result |
+| :--- | :--- | :--- |
+| `gdn_chunk32_tc_{out,state}` (`M=64, 128, 75`) | `80` regs, `48,384 B` SMEM, `0` spills | `max_abs=6.10e-05..6.10e-04`, `cos=0.99999218..0.99999612` |
+| `lm_head_nvfp4_shortlist (7, 256)` | `61` regs, `2,048 B` SMEM, `0` spills | `cos=0.995501`, `max_abs=5.35e-02`, `top16_recall=0.929` |
+| `df2_split_qkv_norm_rope_{q,k,v}` | `35` regs, `528 B` SMEM, `0` spills | `max_abs=0..7.81e-03`, `cos=1.00000000` |
+| `df2_swiglu_packed (8, 6144)` | `24` regs, `0 B` SMEM, `0` spills | `max_abs=1.95e-03`, `cos=0.99999862` |
+| `df2_conv_s1_rmsnorm_{res_out,res_in,m_start1}` | `40` regs, `32 B` SMEM, `0` spills | `max_abs=0..1.56e-02`, `cos=0.99999981..1.00000000` |
+| `qsa_m8_dedup_{bf16,nvfp4,paged}` (dense & sparse) | `184–186` regs, `8,192 B` SMEM, `0` spills | `max_abs=7.45e-09..6.10e-05`, `cos=1.00000000` |
+| `qsa_fa2_tc_{bf16,nvfp4,paged}` (dense & sparse, `M=64`) | `64–72` regs, `30,976 B` SMEM, `0` spills | `max_abs=1.95e-03`, `cos=0.99999829..0.99999871` |
+| `moe_spec` (`B=0`, `B=24` Token0/cap/eff/FP32-ref, `B=32 exact=3`, `B=64`) | `33` regs, `5,264 B` SMEM, `0` spills | Token0/exact: `0.0000e+00`, `cos=1.00000000`; `B=24` full-layer ref: `7.51e-07`, `cos=0.99999726`, `nan=0` |
+
+### 2. Cold-L2 Kernel Shootouts (`task-678`, `profile_pp512` + `probe_4cd`) — "Verify → Measure → Keep" Verdicts
+
+| Shootout (`sm_89` Cold L2) | Baseline | Candidate | Speedup / Verdict |
+| :--- | ---: | ---: | :--- |
+| **`qsa_fa2_bf` vs `qsa_base_bf` (`×10` layers, `PP512`)** | `9.73 ms` | **`2.63 ms`** (`fp4: 2.70 ms`) | **`3.70×` — KEEP (`use_qsa_fa2=true`)** |
+| **`qsa_fa2_bf` vs `qsa_base_bf` (`×10` layers, `PP1024`)** | `37.00 ms` | **`8.54 ms`** (`fp4: 8.62 ms`) | **`4.33×` — KEEP** |
+| **`qsa_fa2_bf` vs `qsa_base_bf` (`×10` layers, `PP2048`)** | `149.09 ms` | **`31.44 ms`** (`fp4: 31.07 ms`) | **`4.74×` (`-117.65 ms`) — KEEP** |
+| `gdn_tc32` vs `gdn_seq` (`×30` layers, `PP512/1024/2048`) | `23.94 / 47.67 / 111.46 ms` | `35.90 / 71.53 / 148.10 ms` | `0.67× / 0.67× / 0.75×` — **DISABLE DEFAULT (`use_gdn_tc=false`)** *(48 KiB SMEM -> 1 CTA/SM)* |
+| **NVFP4-28K vs FP8-16K L2 Shortlist (`M=7, H=2048`)** | `0.0422 ms` (`32.00 MiB`, `759 GB/s`) | **`0.0566 ms`** (`31.50 MiB`, `557 GB/s`; **`0.0579 ms`** post-64MB thrash) | **KEEP (`dflash2_shortlist_nvfp4=true`)** *(`+14 µs` for `1.75×` vocab, 98% L2 retention)* |
+| `QSA M=8 dedup` vs baseline (`×10`, `pos=512 / 2048`) | `0.70 / 2.23 ms` | `0.77 / 3.21–3.68 ms` | `0.90× / 0.61–0.69×` — **REVERTED DISPATCH** *(185 regs -> 1 CTA/SM; 1.18 MiB NVFP4 KV already L2-resident)* |
+
+**Expanded Cold-L2 Prefill Breakdown (All Ops Accounted, `gdn_seq` + `qsa_fa2`):**
+- **`PP512` (`169.49 ms` accounted -> `3,021 tok/s` ceiling):** MoE `96.18 ms` (`gate_up 62.85`, `down 27.33`, `reduce 3.14`, `act 1.52`, `build 1.34`), `gdn_seq 23.94 ms`, FP8 dense `25.03 ms` (`8kx2k 11.49`, `2kx4k 7.02`, `mhc256 6.52`), `mHC` elem `12.86 ms` (`mix_mean 5.73`, `inj_norm 4.12`, `hc_norm 3.01`), BF16 small `6.45 ms`, `qsa_fa2 2.63 ms`, `gdn_conv1d 2.43 ms`, `lm_head 2.01 ms`, `df2_mat_kv 0.97 ms`, `qsa_idx16 0.09 ms`.
+- **`PP1024` (`258.57 ms` accounted -> `3,960 tok/s` ceiling):** MoE `116.59 ms` (`366` tasks = `1.43×` of 256 experts), `gdn_seq 47.67 ms`, FP8 dense `45.61 ms`, `mHC` elem `25.43 ms`, BF16 small `13.07 ms`, `qsa_fa2 8.54 ms`, `gdn_conv1d 3.50 ms`, `lm_head 2.01 ms`, `df2_mat_kv 1.67 ms`.
+- **`PP2048` (`507.57 ms` accounted -> `4,035 tok/s` ceiling):** MoE `193.31 ms` (`631` tasks = `2.46×`), `gdn_seq 111.46 ms`, FP8 dense `84.58 ms`, `mHC` elem `61.99 ms`, `qsa_fa2 31.44 ms` *(down from `149.09 ms`!)*, BF16 small `24.88 ms`, `gdn_conv1d 7.71 ms`, `df2_mat_kv 3.24 ms`, `lm_head 2.01 ms`.
+
+### 3. Single-Load Live End-to-End A/B Sweep (`task-704`, Zero-Disk Wheel, 0 Re-Downloads)
+
+**One zero-disk cold boot (`chunk=2048`, `ctx=8192`, NVFP4 KV, FP8 idx, NVFP4-28K L2 shortlist):** `31.44s @ 1,300 MB/s` Qwen4 (`39.90 GiB`, `93,300/93,300`, `0 B` disk) + `2.75s` DFlash2 (`0.74 GiB`) = **`36.28s` total**; slab `20,422.00 MiB` (`weights=19,807.68`, `states=119.13`, `scratch=461.44`), live peak **`20,676 / 22,563 MiB` (`1,887 MiB` free)**.
+
+- **Live Qwen4 `<think>`/`</think>` Split Verification (`reasoning_effort='low'`):** `think_start_id=248068, think_end_id=248069`; both non-stream and SSE stream cleanly separated `reasoning_content='17 * 23 = 391.'` (`len=14`) and `content='391'` (`len=3`, `finish=stop`) → **PASS**.
+
+#### 3A. Prefill A/B (`--max-chunk 2048`, All `EXACT` First Token)
+
+| Prefill Configuration | `pp512` (`ms`) | `pp1024` (`ms`) | `pp2048` (`ms`) | Verdict |
+| :--- | ---: | ---: | ---: | :--- |
+| Base (seq GDN + scalar QSA) | `2,407.0` (`212.7`) | `2,564.1` (`399.4`) | `2,350.4` (`871.4`) | Baseline |
+| **`+ QSA FA2-TC (seq GDN)` [NEW DEFAULT]** | **`2,520.2` (`203.2`)** | **`2,846.5` (`359.7`)** | **`2,832.3` (`723.1`)** | **`+20.5%` on `pp2048`, `+51.9%` vs M3C — KEEP** |
+| `+ GDN TC-32 + QSA FA2-TC` | `2,402.2` (`213.1`) | `2,736.1` (`374.2`) | `2,692.3` (`760.7`) | Confirms `use_gdn_tc=false` |
+
+#### 3B. Exact 4C.1 / 4C.2 Decode A/B (`B=0`, Resident VRAM Toggles, `exp` = Real Unique Experts/Layer)
+
+| Exact Decode Variant | `paris` | `dijkstra` | `math` | `general` | `pp512` | `pp2048` | Avg `d/v/c` (`ms`) & `exp` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `M=1 Non-Spec (side=OFF)` | `65.92` | `66.19` | `66.15` | `66.10` | `65.50` | `62.10` | `M=1` CUDA Graph (`side=ON: 66.16–66.45`) |
+| `Fixed M=8 Full (side=OFF, ov_full=OFF)` | `110.58` | **`150.92`** | `109.80` | `70.59` | `220.42` | `191.57` | `5.0–5.5 / 29.4–33.1 / 0.62`, **`exp=29.1–33.8`** |
+| `Fixed M=8 Full (side=ON, ov_full=OFF)` | `108.84` | `148.54` | `107.92` | `69.32` | `216.54` | `188.47` | `v=+0.55–0.64 ms/step` → **`use_side_stream=false`!** |
+| `Fixed M=8 Full (side=ON, ov_full=ON)` | `109.55` | `147.28` | `107.52` | `69.00` | `215.59` | `188.56` | Confirms `overlap_commit_full_head=false` |
+| `Adaptive M* Full (EMA, side=ON)` | `116.67` | `133.92` | `111.62` | `88.25` | `205.06` | `179.92` | `4.9–5.5 / 21.6–33.2 / 0.61`, `exp=19.6–32.8` |
+| **`Adaptive M* + NVFP4-28K SL (side=ON)`** | **`135.96`** | `142.44` | **`120.16`** | **`90.99`** | `220.90` | `192.97` | `2.54–3.14 / 21.2–32.9 / 0.60`, `exp=19.1–33.0` |
+| **`Fixed M=8 + NVFP4-28K SL (side=ON)`** | **`125.76`** | `143.51` | `117.94` | `72.24` | **`231.92`** | **`199.15`** | `+22.3%` `paris` / `+8.4%` `dijkstra` vs FP8-16K! |
+
+*(Note: Live `side=OFF` default saves an additional `~0.55–0.64 ms/step` / `+1.5–2%` over the `side=ON` rows above. NVFP4-28K outperforms FP8-16K significantly on Fixed `M=8` — `paris 125.76 vs 102.86`, `dijkstra 143.51 vs 132.35` — and lifts `Adaptive paris` to `135.96 tok/s`, `+9.3%` over M4B/C `124.4`.)*
+
+#### 3C. Milestone 4D-P1: Opt-In `MoE-Spec` Ablation (`--moe-spec-budget`, NVFP4-28K SL, `side=ON`, vs `B=0` Exact Ref)
+
+> **Key Hardware Finding — Real Qwen4 Temporal Expert Locality (`29–34` unique experts at `M=8`, NOT `56`):**
+> Live GPU counters (`d_moe_spec_stats_`) proved 8 consecutive speculative tokens activate only **`29.1–33.9` unique experts/layer** (`19.1–24.8` under Adaptive `M*`). At `M=8`, NVFP4 MoE reads are only `~8.8–9.5 ms` (~30% of verify), while **`~20 ms` (67%) of verify is dense FP8 + `lm_head` + `mHC` + GDN + QSA + launch overhead**. Thus `B=32` only prunes ~1–3 experts/layer (`-0.3 to -0.6 ms/step`), whereas `B=24` delivers **`-1.51 to -2.40 ms/step`** real verify latency savings.
+
+| `MoE-Spec` Variant (`NVFP4-28K SL`) | `paris` (`pfx`) | `dijkstra` (`pfx`) | `math` (`pfx`) | `general` (`pfx`) | `pp512` (`pfx`) | `pp2048` (`pfx`) | `verify ms` (`dijkstra`/`pp2048`) | `exp` (`act/tot`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: |
+| `B=0` Exact (Fixed M=8) | `125.76` (ref) | `143.51` (ref) | `117.94` (ref) | `72.24` (ref) | `231.92` (ref) | `199.15` (ref) | `30.06 / 33.90` | `29.3–33.9` |
+| `B=0` Exact (Adaptive M*) | `135.96` (ref) | `142.44` (ref) | `120.16` (ref) | `90.99` (ref) | `220.90` (ref) | `192.97` (ref) | `23.58 / 32.94` | `19.1–33.0` |
+| `B=40 exact=1` (Fixed) | `126.09` (`64/64`) | **`170.57`** (`148/192`) | `117.02` (`22/192`) | `66.52` (`31/192`) | `231.22` (`128/128`) | `198.71` (`64/64`) | `30.13 / 33.93` | `29.0–32.7 / 33.2` |
+| `B=40 exact=1` (Adaptive) | `135.41` (`64/64`) | `163.12` (`63/192`) | `125.74` (`159/192`) | **`98.66`** (`120/192`) | `218.70` (`128/128`) | `192.27` (`64/64`) | `25.11 / 33.03` | `19.3–32.0 / 32.5` |
+| `B=32 exact=1` (Fixed) | `133.38` (`64/64`) | `143.87` (`42/192`) | `131.38` (`15/192`) | `64.91` (`31/192`) | `232.82` (`128/128`) | `202.17` (`64/64`) | `29.95 / 33.26` | `27.6–30.3 / 33.4` |
+| `B=32 exact=1` (Adaptive) | **`147.58`** (`64/64`) | `158.01` (`158/192`) | `129.96` (`106/192`) | `92.95` (`139/192`) | `221.29` (`128/128`) | `193.17` (`64/64`) | `24.70 / 32.86` | `19.2–30.2 / 33.3` |
+| `B=24 exact=1` (Fixed) | `86.88` (`5/64`) | `148.51` (`63/192`) | **`149.80`** (`15/192`) | `69.19` (`12/192`) | `231.79` (`33/128`) | `200.66` (`64/64`) | **`28.55 / 31.50`** | `23.4–24.0 / 34.1` |
+| `B=24 exact=1` (Adaptive) | `146.14` (`64/64`) | **`166.17`** (`63/192`) | `136.58` (`26/192`) | `91.75` (`36/192`) | **`233.34`** (`33/128`) | `203.13` (`64/64`) | **`25.25 / 31.08`** | `18.4–24.0 / 33.8` |
+| `B=32 Conf-Gated` (Adaptive) | `137.52` (`33/64`) | **`170.40`** (`63/192`) | `132.93` (`106/192`) | `92.40` (`139/192`) | `221.42` (`128/128`) | `184.31` (`30/64`) | `25.53 / 32.56` | `19.1–31.3 / 32.6` |
+| `B=32 Conf-Gated` (Fixed) | `133.82` (`64/64`) | `155.43` (`63/192`) | `131.67` (`15/192`) | `66.02` (`31/192`) | `231.31` (`128/128`) | **`204.52`** (`64/64`) | `29.93 / 32.86` | `27.6–32.2 / 33.7` |
+
+- **`T=0.7` Stochastic Rejection Sampling (`Adaptive + SL`):** `B=0` (`dijkstra 146.56`, `AL=3.969`, `exp=22.2/22.2`; `math 105.72`, `AL=2.826`) vs `B=32` (`dijkstra 137.15`, `AL=3.882`, `exp=22.2/22.7`; `math 102.33`, `AL=2.681`). Because Adaptive `M*` already caps `exp ≈ 21–23 < 32`, `MoE-Spec` remains **strictly opt-in (`--moe-spec-budget 0` default = 100% exact)**; `B=32` Adaptive is the cleanest quality/speed opt-in point (valid typed Python + algebra, `64/64` `paris`, `128/128` `pp512`, `158/192` `dijkstra`), while `B=24` Adaptive delivers the largest real verify-latency drop (`-1.5 to -2.4 ms/step`).

@@ -17,7 +17,9 @@
 namespace l4 {
 
 struct MoEExpertTask;
+struct MoESpecDeviceCfg;
 struct NVFP4KVGroup;
+struct NVFP4ShortlistRow;
 
 struct RunnerOptions {
     int max_seq_len = 8192;
@@ -36,10 +38,22 @@ struct RunnerOptions {
     // Optional DFlash2 block-diffusion speculative decoding
     std::string dflash2_dir;
     bool dflash2_fp8 = true;       // Quantize DFlash2 dense backbone to FP8 (255 MiB vs 510 MiB!)
-    bool dflash2_shortlist = false;// Dynamic+Freq 16K L2-pinned shortlist (32 MiB persisting L2, EVICT_FIRST=false)
-    int dflash2_shortlist_size = 16384;
+    bool dflash2_shortlist = false;// Dynamic+Freq L2-pinned shortlist (EVICT_FIRST=false)
+    bool dflash2_shortlist_nvfp4 = true; // true = NVFP4-28K (31.50 MiB <= 33 MiB L2), false = FP8-16K
+    int dflash2_shortlist_size = 16384;  // Auto-promoted to 28672 when dflash2_shortlist_nvfp4=true
     bool dflash2_adaptive_verify = true; // Confidence-guided adaptive verify M* in {3, 5, 8} (100% exact!)
     bool dflash2_tap_hc_mean = false; // false = attn_in_next [20,24,28,32,36]; true = mean(4 HC) post [19,23,27,31,35]
+    bool overlap_commit_full_head = false; // false = wait ev_commit_done_ before draft_graph when Full 248K head is active
+
+    // Milestone 4C.2 exact sm_89 toggles (measured defaults on live L4!)
+    bool use_side_stream = false;  // Default OFF: fork-join adds +0.60 ms/step event sync overhead at M=8 on saturated GDDR6
+    bool use_gdn_tc = false;       // Default OFF: sequential FP32 register GDN beats 48KiB-SMEM chunk32 TC by 1.33-1.50x on L4!
+    bool use_qsa_fa2 = true;       // Default ON: BF16 TC FlashAttention-2 QSA prefill (M > 8: 3.70x-4.74x speedup!)
+
+    // Opt-in MoE-Spec tail-budgeting for M=2..8 speculative verify (Milestone 4D Priority 1; default 0 = OFF/exact!)
+    int moe_spec_budget = 0;         // 0 = OFF (100% exact); >0 (e.g. 24, 32, 40) = max unique experts/layer
+    int moe_spec_exact_slots = 1;    // >= 1 fixed exact prefix slots (Token 0 always exact); 0 = auto confidence-gated
+    float moe_spec_conf_thresh = 0.70f; // Cumulative DFlash2 confidence threshold when moe_spec_exact_slots == 0
 
     // Zero-disk HTTP streaming loader options (used automatically when model_dir/dflash2_dir is an HF repo or URL)
     int http_streams = 12;
@@ -73,6 +87,8 @@ struct StepTiming {
     double spec_draft_ms = 0.0;
     double spec_verify_ms = 0.0;
     double spec_commit_ms = 0.0;
+    double moe_spec_avg_active_experts = 0.0;
+    double moe_spec_avg_total_experts = 0.0;
 };
 
 class Qwen4Runner {
@@ -118,13 +134,22 @@ public:
     bool has_dflash2() const { return dflash2_enabled_; }
     bool is_paged_kv() const { return qsa_paged_active_; }
     int paged_hot_tokens() const { return qsa_hot_groups_ * 4; }
-    bool has_shortlist_buffers() const { return d_shortlist_w_ != nullptr; }
+    bool has_shortlist_buffers() const { return d_shortlist_w_ != nullptr || d_shortlist_nvfp4_ != nullptr; }
 
     // In-process runtime A/B toggles (keep 40 GiB weights resident in VRAM across variants!)
     void set_dflash2_enabled(bool on);
     void set_dflash2_adaptive_verify(bool on) { opts_.dflash2_adaptive_verify = on; }
     void set_dflash2_shortlist(bool on);
     void set_use_cuda_graph(bool on) { opts_.use_cuda_graph = on; }
+    void set_use_side_stream(bool on);
+    void set_use_gdn_tc(bool on) { opts_.use_gdn_tc = on; }
+    void set_use_qsa_fa2(bool on) { opts_.use_qsa_fa2 = on; }
+    void set_overlap_commit_full_head(bool on) { opts_.overlap_commit_full_head = on; }
+    void set_moe_spec_budget(int budget, int exact_slots = 1, float conf_thresh = 0.70f) {
+        opts_.moe_spec_budget = (budget > 0) ? budget : 0;
+        opts_.moe_spec_exact_slots = (exact_slots >= 0) ? exact_slots : 1;
+        opts_.moe_spec_conf_thresh = conf_thresh;
+    }
 
     // 1-slot Host-RAM prefix checkpoint (~72 MiB Host RAM, +0 MiB VRAM, < 5 ms async restore!)
     void save_prefix_checkpoint();
@@ -179,7 +204,13 @@ private:
     HostTableEngine host_tables_;
     cudaStream_t stream_ = nullptr;
     cudaStream_t commit_stream_ = nullptr;
+    cudaStream_t side_stream_ = nullptr;
     bool commit_in_flight_ = false;
+
+    // Online EMA cost calibration for adaptive verify M* in {3, 5, 8} (seeded from M4 Colab L4 measurements)
+    float t_draft_ema_shortlist_ = 2.6f;
+    float t_draft_ema_full_ = 5.0f;
+    float t_ver_ema_[3] = {19.9f, 23.4f, 29.5f};
 
     // CUDA Graphs for M=1 decode, M=8 DFlash2 draft, and M in {3, 5, 8} read-only verify
     cudaGraph_t decode_graph_ = nullptr;
@@ -192,6 +223,8 @@ private:
     cudaEvent_t ev_commit0_ = nullptr;
     cudaEvent_t ev_commit1_ = nullptr;
     cudaEvent_t ev_commit_done_ = nullptr;
+    cudaEvent_t ev_fork_ = nullptr;
+    cudaEvent_t ev_join_ = nullptr;
     int qsa_high_water_g_ = -1; // Monotonic max paged KV group ever written (P0-1 fix)
 
     // Persistent sequence state buffers (all inside StaticVramSlab!)
@@ -259,6 +292,9 @@ private:
     int32_t*       s_sorted_pairs_ = nullptr;
     float*         s_sorted_wts_ = nullptr;
     int32_t*       s_num_tasks_ = nullptr;
+    MoESpecDeviceCfg* d_moe_spec_cfg_ = nullptr;
+    float*         s_moe_eff_weights_ = nullptr;
+    unsigned long long* d_moe_spec_stats_ = nullptr;
 
     // Logits & argmax (sized for 8 rows when DFlash2 active, else 1 row)
     int            logits_rows_ = 1;
@@ -295,10 +331,12 @@ private:
     __nv_bfloat16* s_df_xc_ = nullptr;          // [8, 2048]
     __nv_bfloat16* s_df_coeff_ = nullptr;       // [8, 512]
     __nv_bfloat16* s_df_q_ = nullptr;           // [8, 2048]
+    __nv_bfloat16* s_df_qkv_ = nullptr;         // [8, 2560] packed QKV scratch
     __nv_bfloat16* s_df_k_ = nullptr;           // [max_prefill_chunk, 256]
     __nv_bfloat16* s_df_v_ = nullptr;           // [max_prefill_chunk, 256]
     __nv_bfloat16* s_df_g_ = nullptr;           // [8, 6144]
     __nv_bfloat16* s_df_u_ = nullptr;           // [8, 6144]
+    __nv_bfloat16* s_df_gu_ = nullptr;          // [8, 12288] packed gate_up scratch
     __nv_bfloat16* s_df_pred_h_ = nullptr;      // [7, 2048]
     float*         s_df_sel_h_ = nullptr;       // [7, 256]
     int32_t*       s_df_cand_ids_ = nullptr;    // [7, 16]
@@ -308,7 +346,8 @@ private:
     int32_t*       h_df_cand_ids_ = nullptr;
     float*         h_df_cand_vals_ = nullptr;
     float*         h_df_sel_h_ = nullptr;
-    uint8_t*       d_shortlist_w_ = nullptr;    // [shortlist_size, 2048] (32 MiB L2-pinned!)
+    uint8_t*       d_shortlist_w_ = nullptr;    // [shortlist_size, 2048] (FP8-16K L2-pinned)
+    NVFP4ShortlistRow* d_shortlist_nvfp4_ = nullptr; // [shortlist_size] (NVFP4-28K: 31.50 MiB L2-pinned!)
     float*         d_shortlist_s_ = nullptr;    // [shortlist_size]
     int32_t*       d_shortlist_map_ = nullptr;  // [shortlist_size]
     int32_t*       d_sl_upd_slots_ = nullptr;   // [shortlist_size] device staging for dynamic shortlist update

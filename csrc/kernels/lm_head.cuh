@@ -8,7 +8,17 @@
 
 #include "../core/cuda_utils.cuh"
 
+#include <algorithm>
+
 namespace l4 {
+
+// Contiguous NVFP4 block-16 shortlist row for H=2048 (1024 B packed E2M1 nibbles + 128 B E4M3 scales = 1152 B/row).
+// 28,672 rows = 33,030,144 B = 31.50 MiB -> fits inside L4's 33 MiB persisting L2 with a SINGLE window!
+struct alignas(16) NVFP4ShortlistRow {
+    uint8_t w[1024]; // [2048 / 2] packed E2M1 nibbles (low nibble = even col)
+    uint8_t s[128];  // [2048 / 16] FP8 E4M3 block-16 scales
+};
+static_assert(sizeof(NVFP4ShortlistRow) == 1152, "NVFP4ShortlistRow must be exactly 1152 bytes");
 
 namespace detail {
 
@@ -223,6 +233,173 @@ __global__ void lm_head_fp8_swapped_tc_m8_kernel(
                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                             : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (warp_active) {
+            const float sc0 = W_scale[r0];
+            const float sc1 = W_scale[r1];
+            const int m0 = t * 2;
+            const int m1 = m0 + 1;
+            if (m0 < M) {
+                logits[(size_t)m0 * V + r0] = c0 * sc0;
+                logits[(size_t)m0 * V + r1] = c2 * sc1;
+            }
+            if (m1 < M) {
+                logits[(size_t)m1 * V + r0] = c1 * sc0;
+                logits[(size_t)m1 * V + r1] = c3 * sc1;
+            }
+        }
+    }
+}
+
+// NVFP4 block-16 L2-pinned shortlist M=1 GEMV (no evict_first; pins both nibbles and scales!).
+__global__ void lm_head_nvfp4_m1_kernel(
+    const __nv_bfloat16* __restrict__ X,       // [H=2048]
+    const NVFP4ShortlistRow* __restrict__ W,   // [V]
+    const float* __restrict__ W_scale,         // [V] per-row FP32 scale
+    float* __restrict__ logits,                // [V]
+    int V, int H)
+{
+    constexpr int WARPS = 8;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+
+    __shared__ float smem_x[2048];
+    for (int i = threadIdx.x; i < H; i += blockDim.x) smem_x[i] = __bfloat162float(X[i]);
+    __syncthreads();
+
+    const int n_blk = H >> 4;
+    const int total_tiles = (V + WARPS - 1) / WARPS;
+    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int row = tile * WARPS + warp_id;
+        if (row >= V) continue;
+        const NVFP4ShortlistRow& rw = W[row];
+        const uint2* w_u2 = reinterpret_cast<const uint2*>(rw.w);
+        float acc = 0.0f;
+        for (int b = lane_id; b < n_blk; b += 32) {
+            uint2 pk = w_u2[b];
+            half2 h[8];
+            unpack_fp4x4_to_half2x2(pk.x & 0xFFFFu, h[0], h[1]);
+            unpack_fp4x4_to_half2x2(pk.x >> 16,     h[2], h[3]);
+            unpack_fp4x4_to_half2x2(pk.y & 0xFFFFu, h[4], h[5]);
+            unpack_fp4x4_to_half2x2(pk.y >> 16,     h[6], h[7]);
+            const float* xb = smem_x + (b << 4);
+            float bsum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 wf = __half22float2(h[j]);
+                bsum += wf.x * xb[j * 2] + wf.y * xb[j * 2 + 1];
+            }
+            acc += bsum * fp8_e4m3_to_float(rw.s[b]);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane_id == 0) logits[row] = acc * W_scale[row];
+    }
+}
+
+// Swapped Register-Direct FP16 Tensor Core NVFP4 shortlist lm_head for M in 2..8 (V % 16 == 0, H % 128 == 0, H <= 2048).
+// Computes W(m16) x X(n8) using mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 with NO evict_first!
+// Both nibbles and block-16 scales reside in the single L2-pinned NVFP4ShortlistRow slab (31.50 MiB @ 28K!).
+__global__ void lm_head_nvfp4_swapped_tc_m8_kernel(
+    const __nv_bfloat16* __restrict__ X,       // [M, H]
+    const NVFP4ShortlistRow* __restrict__ W,   // [V]
+    const float* __restrict__ W_scale,         // [V] per-row FP32 scale
+    float* __restrict__ logits,                // [M, V]
+    int M, int V, int H)
+{
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int g = lane_id >> 2;
+    const int t = lane_id & 3;
+
+    __shared__ half smem_x[8][128]; // 2 KiB static SMEM
+    const int k_blks = H >> 7;
+    const int total_tiles = (V + 63) >> 6;
+
+    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int row0 = tile * 64 + warp_id * 16;
+        const bool warp_active = (row0 < V);
+        const int r0 = row0 + g;
+        const int r1 = r0 + 8;
+
+        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+
+        for (int kb = 0; kb < k_blks; ++kb) {
+            const int k_base = kb << 7;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) {
+                    float fv = __bfloat162float(X[(size_t)m * H + k_base + tid]);
+                    fv = fminf(fmaxf(fv, -65504.0f), 65504.0f);
+                    smem_x[m][tid] = __float2half(fv);
+                } else {
+                    smem_x[m][tid] = __float2half(0.0f);
+                }
+            }
+            __syncthreads();
+
+            if (warp_active) {
+                // Each kb covers 128 elems = 64 B of packed nibbles (4 x uint4) + 8 B of FP8 E4M3 scales (4 x uint16).
+                // Thread t in 0..3 owns 2 contiguous block-16 groups (32 elems = 1 uint4 + 1 uint16)!
+                const uint4 wq0 = reinterpret_cast<const uint4*>(W[r0].w + kb * 64)[t];
+                const uint4 wq1 = reinterpret_cast<const uint4*>(W[r1].w + kb * 64)[t];
+                const uint16_t s0_2 = reinterpret_cast<const uint16_t*>(W[r0].s + kb * 8)[t];
+                const uint16_t s1_2 = reinterpret_cast<const uint16_t*>(W[r1].s + kb * 8)[t];
+                const half2 s0_pair = fp8x2_e4m3_to_half2(s0_2);
+                const half2 s1_pair = fp8x2_e4m3_to_half2(s1_2);
+                const half2 s0_arr[2] = {__low2half2(s0_pair), __high2half2(s0_pair)};
+                const half2 s1_arr[2] = {__low2half2(s1_pair), __high2half2(s1_pair)};
+                const uint32_t w0_arr[4] = {wq0.x, wq0.y, wq0.z, wq0.w};
+                const uint32_t w1_arr[4] = {wq1.x, wq1.y, wq1.z, wq1.w};
+
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const half2 sc0 = s0_arr[h];
+                    const half2 sc1 = s1_arr[h];
+                    const uint32_t* xb = reinterpret_cast<const uint32_t*>(&smem_x[g][(t * 2 + h) * 16]);
+                    #pragma unroll
+                    for (int w = 0; w < 2; ++w) {
+                        const uint32_t p0 = w0_arr[h * 2 + w];
+                        const uint32_t p1 = w1_arr[h * 2 + w];
+                        half2 h0, h1, h2, h3;
+
+                        // Lower 16 bits -> 4 nibbles (cols 0..3)
+                        unpack_fp4x4_to_half2x2(p0 & 0xFFFFu, h0, h2);
+                        unpack_fp4x4_to_half2x2(p1 & 0xFFFFu, h1, h3);
+                        h0 = __hmul2(h0, sc0); h2 = __hmul2(h2, sc0);
+                        h1 = __hmul2(h1, sc1); h3 = __hmul2(h3, sc1);
+                        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&h0);
+                        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
+                        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
+                        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                              "r"(xb[w * 4 + 0]), "r"(xb[w * 4 + 1]));
+
+                        // Upper 16 bits -> 4 nibbles (cols 4..7)
+                        unpack_fp4x4_to_half2x2(p0 >> 16, h0, h2);
+                        unpack_fp4x4_to_half2x2(p1 >> 16, h1, h3);
+                        h0 = __hmul2(h0, sc0); h2 = __hmul2(h2, sc0);
+                        h1 = __hmul2(h1, sc1); h3 = __hmul2(h3, sc1);
+                        a0 = *reinterpret_cast<const uint32_t*>(&h0);
+                        a1 = *reinterpret_cast<const uint32_t*>(&h1);
+                        a2 = *reinterpret_cast<const uint32_t*>(&h2);
+                        a3 = *reinterpret_cast<const uint32_t*>(&h3);
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                              "r"(xb[w * 4 + 2]), "r"(xb[w * 4 + 3]));
                     }
                 }
             }
@@ -554,6 +731,100 @@ __global__ void scatter_shortlist_rows_kernel(
         dst_s[slot] = src_s[tok];
         dst_map[slot] = tok;
     }
+}
+
+// Scatter-gather + on-GPU NVFP4 block-16 quantization from FP8 lm_head rows into L2-pinned NVFP4ShortlistRow slab!
+// Grid: [count], Block: 128 threads (each thread quantizes 1 block of 16 elems -> 128*16 = 2048!).
+__global__ void scatter_shortlist_rows_nvfp4_kernel(
+    const uint8_t* __restrict__ src_w,     // [V, H] FP8 E4M3
+    const float* __restrict__ src_s,       // [V] per-row FP32 scale
+    NVFP4ShortlistRow* __restrict__ dst,   // [sv] contiguous 1152 B/row
+    float* __restrict__ dst_s,             // [sv] per-row FP32 scale
+    int32_t* __restrict__ dst_map,         // [sv] -> global vocab ID
+    const int32_t* __restrict__ slots,
+    const int32_t* __restrict__ toks,
+    int count, int H)
+{
+    const int i = blockIdx.x;
+    if (i >= count) return;
+    const int slot = slots[i];
+    const int tok = toks[i];
+    const int n_blk = H >> 4;
+    const uint4* s_ptr = reinterpret_cast<const uint4*>(src_w + (size_t)tok * H);
+    uint2* d_w = reinterpret_cast<uint2*>(dst[slot].w);
+    uint8_t* d_s = dst[slot].s;
+
+    for (int blk = threadIdx.x; blk < n_blk; blk += blockDim.x) {
+        const uint4 raw = s_ptr[blk];
+        const uint16_t* p2 = reinterpret_cast<const uint16_t*>(&raw);
+        float vals[16];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float2 f = __half22float2(fp8x2_e4m3_to_half2(p2[j]));
+            vals[j * 2 + 0] = f.x;
+            vals[j * 2 + 1] = f.y;
+            amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+        const uint8_t s_u8 = (amax > 0.0f) ? f32_to_fp8_e4m3_dev(amax * (1.0f / 6.0f)) : 0u;
+        const float s_eff = fp8_e4m3_to_float(s_u8);
+        const float inv_s = (s_eff > 0.0f) ? (1.0f / s_eff) : 0.0f;
+
+        uint32_t lo = 0u, hi = 0u;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t n0 = (uint32_t)f32_to_fp4_e2m1(vals[j * 2 + 0] * inv_s);
+            uint32_t n1 = (uint32_t)f32_to_fp4_e2m1(vals[j * 2 + 1] * inv_s);
+            lo |= (n0 | (n1 << 4)) << (j * 8);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t n0 = (uint32_t)f32_to_fp4_e2m1(vals[8 + j * 2 + 0] * inv_s);
+            uint32_t n1 = (uint32_t)f32_to_fp4_e2m1(vals[8 + j * 2 + 1] * inv_s);
+            hi |= (n0 | (n1 << 4)) << (j * 8);
+        }
+        d_w[blk] = make_uint2(lo, hi);
+        d_s[blk] = s_u8;
+    }
+    if (threadIdx.x == 0) {
+        dst_s[slot] = src_s[tok];
+        dst_map[slot] = tok;
+    }
+}
+
+inline void launch_scatter_shortlist_rows_nvfp4(
+    const uint8_t* src_w,
+    const float* src_s,
+    NVFP4ShortlistRow* dst,
+    float* dst_s,
+    int32_t* dst_map,
+    const int32_t* d_slots,
+    const int32_t* d_toks,
+    int count, int H,
+    cudaStream_t stream)
+{
+    if (count <= 0) return;
+    scatter_shortlist_rows_nvfp4_kernel<<<count, 128, 0, stream>>>(
+        src_w, src_s, dst, dst_s, dst_map, d_slots, d_toks, count, H);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+inline void launch_lm_head_nvfp4_batch(
+    const __nv_bfloat16* X,
+    const NVFP4ShortlistRow* W,
+    const float* W_scale,
+    float* logits,
+    int M, int V, int H,
+    cudaStream_t stream)
+{
+    if (M == 1) {
+        detail::lm_head_nvfp4_m1_kernel<<<L4_SM_COUNT * 2, 256, 0, stream>>>(X, W, W_scale, logits, V, H);
+        CHECK_CUDA(cudaGetLastError());
+        return;
+    }
+    int grid = std::min((V + 63) / 64, L4_SM_COUNT * 4);
+    detail::lm_head_nvfp4_swapped_tc_m8_kernel<<<grid, 128, 0, stream>>>(X, W, W_scale, logits, M, V, H);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 inline void launch_lm_head_fp8_batch(

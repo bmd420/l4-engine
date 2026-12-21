@@ -55,10 +55,21 @@ int main(int argc, char** argv) {
         else if (a == "--bf16-dflash2") opts.dflash2_fp8 = false;
         else if (a == "--dflash2-full-head") opts.dflash2_shortlist = false;
         else if (a == "--dflash2-shortlist") opts.dflash2_shortlist = true;
+        else if (a == "--dflash2-shortlist-fp8") opts.dflash2_shortlist_nvfp4 = false;
+        else if (a == "--dflash2-shortlist-nvfp4") opts.dflash2_shortlist_nvfp4 = true;
         else if (a == "--dflash2-shortlist-size" && i + 1 < argc) opts.dflash2_shortlist_size = std::atoi(argv[++i]);
         else if (a == "--no-dflash2-adaptive") opts.dflash2_adaptive_verify = false;
         else if (a == "--dflash2-adaptive") opts.dflash2_adaptive_verify = true;
         else if (a == "--dflash2-tap-mean") opts.dflash2_tap_hc_mean = true;
+        else if (a == "--overlap-commit-full") opts.overlap_commit_full_head = true;
+        else if (a == "--no-side-stream") opts.use_side_stream = false;
+        else if (a == "--side-stream") opts.use_side_stream = true;
+        else if (a == "--no-gdn-tc") opts.use_gdn_tc = false;
+        else if (a == "--gdn-tc") opts.use_gdn_tc = true;
+        else if (a == "--no-qsa-fa2") opts.use_qsa_fa2 = false;
+        else if (a == "--moe-spec-budget" && i + 1 < argc) opts.moe_spec_budget = std::atoi(argv[++i]);
+        else if (a == "--moe-spec-exact-slots" && i + 1 < argc) opts.moe_spec_exact_slots = std::atoi(argv[++i]);
+        else if (a == "--moe-spec-conf-thresh" && i + 1 < argc) opts.moe_spec_conf_thresh = std::strtof(argv[++i], nullptr);
         else if (a == "--http-streams" && i + 1 < argc) opts.http_streams = std::atoi(argv[++i]);
         else if (a == "--skip-engram") opts.skip_engram = true;
         else if (a == "--ignore-eos") stop_on_eos = false;
@@ -115,12 +126,16 @@ int main(int argc, char** argv) {
                         tm.decode_tokens, tm.decode_ms_total, tg_tps, mpt,
                         tm.vram_used_mib, tm.vram_free_mib);
             if (tm.spec_steps > 0) {
-                std::printf("[spec ] %-24s | steps=%d accepted=%d AL=%.3f | draft=%.2f verify=%.2f commit=%.2f ms/step\n",
+                std::printf("[spec ] %-24s | steps=%d accepted=%d AL=%.3f | draft=%.2f verify=%.2f commit=%.2f ms/step",
                             label.c_str(), tm.spec_steps, tm.spec_accepted_total,
                             (double)tm.spec_accepted_total / tm.spec_steps,
                             tm.spec_draft_ms / tm.spec_steps,
                             tm.spec_verify_ms / tm.spec_steps,
                             tm.spec_commit_ms / tm.spec_steps);
+                if (tm.moe_spec_avg_total_experts > 0.0) {
+                    std::printf(" | exp=%.1f/%.1f", tm.moe_spec_avg_active_experts, tm.moe_spec_avg_total_experts);
+                }
+                std::printf("\n");
             }
             if (!dump_logits_path.empty() && label == "paris") {
                 runner.reset();
@@ -188,11 +203,15 @@ int main(int argc, char** argv) {
                 timing.vram_used_mib, timing.vram_free_mib);
     if (timing.spec_steps > 0) {
         double al = (double)timing.spec_accepted_total / (double)timing.spec_steps;
-        std::printf("[cli] DFLASH2   | steps=%d accepted=%d AL=%.3f | draft=%.2f ms/step | verify=%.2f ms/step | commit=%.2f ms/step\n",
+        std::printf("[cli] DFLASH2   | steps=%d accepted=%d AL=%.3f | draft=%.2f ms/step | verify=%.2f ms/step | commit=%.2f ms/step",
                     timing.spec_steps, timing.spec_accepted_total, al,
                     timing.spec_draft_ms / timing.spec_steps,
                     timing.spec_verify_ms / timing.spec_steps,
                     timing.spec_commit_ms / timing.spec_steps);
+        if (timing.moe_spec_avg_total_experts > 0.0) {
+            std::printf(" | exp=%.1f/%.1f", timing.moe_spec_avg_active_experts, timing.moe_spec_avg_total_experts);
+        }
+        std::printf("\n");
     }
     return 0;
     } catch (const std::exception& exc) {

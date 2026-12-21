@@ -30,6 +30,10 @@ struct DFlash2LayerWeights {
     DFlash2ConvWeights mlp_conv;
 
     // Dense projections (either FP8 block-128 or BF16)
+    // When is_fp8 == true and dims are multiples of 128, qkv_proj_fp8 packs [q; k; v] and
+    // gate_up_proj_fp8 packs [gate; up] contiguously with zero duplicate VRAM; individual
+    // q/k/v and gate/up descriptors are sub-slices pointing directly into the packed slabs!
+    FP8Block128Weight qkv_proj_fp8, gate_up_proj_fp8;
     FP8Block128Weight q_proj_fp8, k_proj_fp8, v_proj_fp8, o_proj_fp8;
     FP8Block128Weight gate_proj_fp8, up_proj_fp8, down_proj_fp8;
 
@@ -91,13 +95,21 @@ struct DFlash2Weights {
             add((size_t)2 * c.conv_kernel_size * H * 2);
             add_lin(conv_out, H);
             // attention
-            add_lin(QD, H);
-            add_lin(KVD, H);
-            add_lin(KVD, H);
+            if (fp8 && (QD % 128 == 0) && (KVD % 128 == 0)) {
+                add_lin(QD + 2 * KVD, H);
+            } else {
+                add_lin(QD, H);
+                add_lin(KVD, H);
+                add_lin(KVD, H);
+            }
             add_lin(H, QD);
             // MLP
-            add_lin(I, H);
-            add_lin(I, H);
+            if (fp8 && (I % 128 == 0)) {
+                add_lin(2 * I, H);
+            } else {
+                add_lin(I, H);
+                add_lin(I, H);
+            }
             add_lin(H, I);
         }
         return tot;
@@ -143,12 +155,37 @@ struct DFlash2Weights {
             lw.mlp_conv.base_kernel = slab.alloc<__nv_bfloat16>((size_t)2 * c.conv_kernel_size * H);
             alloc_lin(lw.mlp_conv.kernel_proj_fp8, lw.mlp_conv.kernel_proj_bf16, conv_out, H);
 
-            alloc_lin(lw.q_proj_fp8, lw.q_proj_bf16, QD, H);
-            alloc_lin(lw.k_proj_fp8, lw.k_proj_bf16, KVD, H);
-            alloc_lin(lw.v_proj_fp8, lw.v_proj_bf16, KVD, H);
+            if (fp8 && (QD % 128 == 0) && (KVD % 128 == 0) && (H % 128 == 0)) {
+                const int k_blks_h = H / 128;
+                alloc_lin(lw.qkv_proj_fp8, lw.q_proj_bf16, QD + 2 * KVD, H);
+                lw.q_proj_bf16 = lw.k_proj_bf16 = lw.v_proj_bf16 = nullptr;
+                lw.q_proj_fp8 = {lw.qkv_proj_fp8.w, lw.qkv_proj_fp8.scale_inv, QD, H};
+                lw.k_proj_fp8 = {lw.qkv_proj_fp8.w + (size_t)QD * H,
+                                 lw.qkv_proj_fp8.scale_inv + (size_t)(QD / 128) * k_blks_h,
+                                 KVD, H};
+                lw.v_proj_fp8 = {lw.qkv_proj_fp8.w + (size_t)(QD + KVD) * H,
+                                 lw.qkv_proj_fp8.scale_inv + (size_t)((QD + KVD) / 128) * k_blks_h,
+                                 KVD, H};
+            } else {
+                lw.qkv_proj_fp8 = {};
+                alloc_lin(lw.q_proj_fp8, lw.q_proj_bf16, QD, H);
+                alloc_lin(lw.k_proj_fp8, lw.k_proj_bf16, KVD, H);
+                alloc_lin(lw.v_proj_fp8, lw.v_proj_bf16, KVD, H);
+            }
             alloc_lin(lw.o_proj_fp8, lw.o_proj_bf16, H, QD);
-            alloc_lin(lw.gate_proj_fp8, lw.gate_proj_bf16, I, H);
-            alloc_lin(lw.up_proj_fp8,   lw.up_proj_bf16,   I, H);
+            if (fp8 && (I % 128 == 0) && (H % 128 == 0)) {
+                const int k_blks_h = H / 128;
+                alloc_lin(lw.gate_up_proj_fp8, lw.gate_proj_bf16, 2 * I, H);
+                lw.gate_proj_bf16 = lw.up_proj_bf16 = nullptr;
+                lw.gate_proj_fp8 = {lw.gate_up_proj_fp8.w, lw.gate_up_proj_fp8.scale_inv, I, H};
+                lw.up_proj_fp8   = {lw.gate_up_proj_fp8.w + (size_t)I * H,
+                                    lw.gate_up_proj_fp8.scale_inv + (size_t)(I / 128) * k_blks_h,
+                                    I, H};
+            } else {
+                lw.gate_up_proj_fp8 = {};
+                alloc_lin(lw.gate_proj_fp8, lw.gate_proj_bf16, I, H);
+                alloc_lin(lw.up_proj_fp8,   lw.up_proj_bf16,   I, H);
+            }
             alloc_lin(lw.down_proj_fp8, lw.down_proj_bf16, H, I);
         }
     }

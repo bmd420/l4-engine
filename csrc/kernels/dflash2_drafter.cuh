@@ -20,6 +20,7 @@ namespace l4 {
 namespace detail {
 
 // Grouped dynamic K=2 causal depthwise conv within one draft block (matches dflash_sglang.py line 838).
+// Vectorized uint4 (8 BF16s/thread) fast path when H % 8 == 0 && group_size % 8 == 0.
 // coeff_proj: [M, 2(side), 2(tap), num_groups] BF16
 // base_kernel: [2(side), 2(tap), H] BF16
 __global__ void dflash2_grouped_conv_kernel(
@@ -29,6 +30,57 @@ __global__ void dflash2_grouped_conv_kernel(
     __nv_bfloat16* __restrict__ out,              // [M, H]
     int M, int H, int side, int num_groups, int group_size, int block_size)
 {
+    if ((H & 7) == 0 && (group_size & 7) == 0) {
+        const int idx8 = blockIdx.x * blockDim.x + threadIdx.x;
+        const int h8 = H >> 3;
+        if (idx8 >= M * h8) return;
+        const int t = idx8 / h8;
+        const int c8 = idx8 % h8;
+        const int c0 = c8 << 3;
+        const int g = c0 / group_size;
+        const int pos_in_blk = t % block_size;
+
+        const __nv_bfloat16* delta_t = coeff_proj + ((size_t)t * 2 + side) * (2 * num_groups);
+        const __nv_bfloat16* base_s  = base_kernel + (size_t)side * (2 * H);
+
+        const float d0 = __bfloat162float(delta_t[0 * num_groups + g]);
+        uint4 xv = reinterpret_cast<const uint4*>(x)[idx8];
+        uint4 b0v = reinterpret_cast<const uint4*>(base_s + 0 * H)[c8];
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* b0p = reinterpret_cast<const __nv_bfloat162*>(&b0v);
+
+        float acc[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(xp[j]);
+            float2 bf = __bfloat1622float2(b0p[j]);
+            acc[j * 2 + 0] = (bf.x + d0) * xf.x;
+            acc[j * 2 + 1] = (bf.y + d0) * xf.y;
+        }
+        if (pos_in_blk >= 1) {
+            const float d1 = __bfloat162float(delta_t[1 * num_groups + g]);
+            uint4 xpv = reinterpret_cast<const uint4*>(x)[(size_t)(t - 1) * h8 + c8];
+            uint4 b1v = reinterpret_cast<const uint4*>(base_s + 1 * H)[c8];
+            const __nv_bfloat162* xpp = reinterpret_cast<const __nv_bfloat162*>(&xpv);
+            const __nv_bfloat162* b1p = reinterpret_cast<const __nv_bfloat162*>(&b1v);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __bfloat1622float2(xpp[j]);
+                float2 bf = __bfloat1622float2(b1p[j]);
+                acc[j * 2 + 0] += (bf.x + d1) * xf.x;
+                acc[j * 2 + 1] += (bf.y + d1) * xf.y;
+            }
+        }
+        uint4 ov;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            op[j] = __floats2bfloat162_rn(acc[j * 2 + 0], acc[j * 2 + 1]);
+        }
+        reinterpret_cast<uint4*>(out)[idx8] = ov;
+        return;
+    }
+
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= M * H) return;
     int t = idx / H;
@@ -46,6 +98,241 @@ __global__ void dflash2_grouped_conv_kernel(
         acc += c1 * __bfloat162float(x[(size_t)(t - 1) * H + c]);
     }
     out[idx] = __float2bfloat16(acc);
+}
+
+// Fused grouped_conv(side=1) + residual add (in-place) + 1-centered RMSNorm!
+// Eliminates intermediate sc_x_conv write/read and saves 10 kernel launches per draft block.
+// Grid: [m_count], Block: 256 threads (for H=2048, each thread handles 1 uint4 = 8 BF16s!).
+__global__ void dflash2_grouped_conv_side1_rmsnorm_res_kernel(
+    const __nv_bfloat16* __restrict__ x,          // [M, H]
+    const __nv_bfloat16* __restrict__ coeff_proj, // [M, 2 * 2 * num_groups]
+    const __nv_bfloat16* __restrict__ base_kernel,// [2, 2, H]
+    const __nv_bfloat16* __restrict__ norm_w,     // [H] (1-centered)
+    __nv_bfloat16* __restrict__ residual_inout,   // [M, H] (updated in-place!)
+    __nv_bfloat16* __restrict__ out,              // [m_count, H]
+    int m_start, int H, int num_groups, int group_size, int block_size, float eps)
+{
+    const int row_out = blockIdx.x;
+    const int t = m_start + row_out;
+    const int tid = threadIdx.x;
+    const int h8 = H >> 3;
+    const int pos_in_blk = t % block_size;
+
+    const __nv_bfloat16* delta_t = coeff_proj + ((size_t)t * 2 + 1) * (2 * num_groups);
+    const __nv_bfloat16* base_s  = base_kernel + (size_t)1 * (2 * H);
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+    const uint4* b0_8 = reinterpret_cast<const uint4*>(base_s + 0 * H);
+    const uint4* b1_8 = reinterpret_cast<const uint4*>(base_s + 1 * H);
+    const uint4* nw8 = reinterpret_cast<const uint4*>(norm_w);
+    uint4* r8 = reinterpret_cast<uint4*>(residual_inout + (size_t)t * H);
+    uint4* o8 = reinterpret_cast<uint4*>(out + (size_t)row_out * H);
+
+    __shared__ float s_red[8];
+    float sum_sq = 0.0f;
+    if (h8 == 256) {
+        const float d0 = __bfloat162float(delta_t[0 * num_groups + (tid * 8) / group_size]);
+        const float d1 = (pos_in_blk >= 1) ? __bfloat162float(delta_t[1 * num_groups + (tid * 8) / group_size]) : 0.0f;
+        uint4 xv = x8[(size_t)t * h8 + tid];
+        uint4 b0v = b0_8[tid];
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* b0p = reinterpret_cast<const __nv_bfloat162*>(&b0v);
+        float acc[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(xp[j]);
+            float2 bf = __bfloat1622float2(b0p[j]);
+            acc[j * 2 + 0] = (bf.x + d0) * xf.x;
+            acc[j * 2 + 1] = (bf.y + d0) * xf.y;
+        }
+        if (pos_in_blk >= 1) {
+            uint4 xpv = x8[(size_t)(t - 1) * h8 + tid];
+            uint4 b1v = b1_8[tid];
+            const __nv_bfloat162* xpp = reinterpret_cast<const __nv_bfloat162*>(&xpv);
+            const __nv_bfloat162* b1p = reinterpret_cast<const __nv_bfloat162*>(&b1v);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __bfloat1622float2(xpp[j]);
+                float2 bf = __bfloat1622float2(b1p[j]);
+                acc[j * 2 + 0] += (bf.x + d1) * xf.x;
+                acc[j * 2 + 1] += (bf.y + d1) * xf.y;
+            }
+        }
+        uint4 rv = r8[tid];
+        __nv_bfloat162* rp = reinterpret_cast<__nv_bfloat162*>(&rv);
+        float r_vals[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 conv_b = __floats2bfloat162_rn(acc[j * 2 + 0], acc[j * 2 + 1]);
+            float2 cf = __bfloat1622float2(conv_b);
+            float2 rf = __bfloat1622float2(rp[j]);
+            float v0 = rf.x + cf.x, v1 = rf.y + cf.y;
+            __nv_bfloat162 up = __floats2bfloat162_rn(v0, v1);
+            rp[j] = up;
+            float2 uf = __bfloat1622float2(up);
+            r_vals[j * 2 + 0] = uf.x;
+            r_vals[j * 2 + 1] = uf.y;
+            sum_sq += uf.x * uf.x + uf.y * uf.y;
+        }
+        r8[tid] = rv;
+
+        const int warp_id = tid >> 5;
+        const int lane_id = tid & 31;
+        sum_sq = warp_reduce_sum(sum_sq);
+        if (lane_id == 0) s_red[warp_id] = sum_sq;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_red[w];
+            s_red[0] = rsqrtf(tot / (float)H + eps);
+        }
+        __syncthreads();
+        const float inv_rms = s_red[0];
+
+        uint4 nwv = nw8[tid];
+        const __nv_bfloat162* nwp = reinterpret_cast<const __nv_bfloat162*>(&nwv);
+        uint4 ov;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 wf = __bfloat1622float2(nwp[j]);
+            op[j] = __floats2bfloat162_rn(r_vals[j * 2 + 0] * inv_rms * wf.x,
+                                          r_vals[j * 2 + 1] * inv_rms * wf.y);
+        }
+        o8[tid] = ov;
+    } else {
+        for (int c8 = tid; c8 < h8; c8 += blockDim.x) {
+            int g = (c8 * 8) / group_size;
+            float dd0 = __bfloat162float(delta_t[0 * num_groups + g]);
+            uint4 xv = x8[(size_t)t * h8 + c8];
+            uint4 b0v = b0_8[c8];
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const __nv_bfloat162* b0p = reinterpret_cast<const __nv_bfloat162*>(&b0v);
+            float acc[8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __bfloat1622float2(xp[j]);
+                float2 bf = __bfloat1622float2(b0p[j]);
+                acc[j * 2 + 0] = (bf.x + dd0) * xf.x;
+                acc[j * 2 + 1] = (bf.y + dd0) * xf.y;
+            }
+            if (pos_in_blk >= 1) {
+                float dd1 = __bfloat162float(delta_t[1 * num_groups + g]);
+                uint4 xpv = x8[(size_t)(t - 1) * h8 + c8];
+                uint4 b1v = b1_8[c8];
+                const __nv_bfloat162* xpp = reinterpret_cast<const __nv_bfloat162*>(&xpv);
+                const __nv_bfloat162* b1p = reinterpret_cast<const __nv_bfloat162*>(&b1v);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(xpp[j]);
+                    float2 bf = __bfloat1622float2(b1p[j]);
+                    acc[j * 2 + 0] += (bf.x + dd1) * xf.x;
+                    acc[j * 2 + 1] += (bf.y + dd1) * xf.y;
+                }
+            }
+            uint4 rv = r8[c8];
+            __nv_bfloat162* rp = reinterpret_cast<__nv_bfloat162*>(&rv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                __nv_bfloat162 conv_b = __floats2bfloat162_rn(acc[j * 2 + 0], acc[j * 2 + 1]);
+                float2 cf = __bfloat1622float2(conv_b);
+                float2 rf = __bfloat1622float2(rp[j]);
+                __nv_bfloat162 up = __floats2bfloat162_rn(rf.x + cf.x, rf.y + cf.y);
+                rp[j] = up;
+                float2 uf = __bfloat1622float2(up);
+                sum_sq += uf.x * uf.x + uf.y * uf.y;
+            }
+            r8[c8] = rv;
+        }
+        const int warp_id = tid >> 5;
+        const int lane_id = tid & 31;
+        sum_sq = warp_reduce_sum(sum_sq);
+        if (lane_id == 0) s_red[warp_id] = sum_sq;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_red[w];
+            s_red[0] = rsqrtf(tot / (float)H + eps);
+        }
+        __syncthreads();
+        const float inv_rms = s_red[0];
+        for (int c8 = tid; c8 < h8; c8 += blockDim.x) {
+            uint4 rv = r8[c8];
+            uint4 nwv = nw8[c8];
+            const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+            const __nv_bfloat162* nwp = reinterpret_cast<const __nv_bfloat162*>(&nwv);
+            uint4 ov;
+            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 uf = __bfloat1622float2(rp[j]);
+                float2 wf = __bfloat1622float2(nwp[j]);
+                op[j] = __floats2bfloat162_rn(uf.x * inv_rms * wf.x, uf.y * inv_rms * wf.y);
+            }
+            o8[c8] = ov;
+        }
+    }
+}
+
+// Fused split packed QKV [M, 2560] -> Q [M, 16, 128] (norm+RoPE), K [M, 2, 128] (norm+RoPE), V [M, 2, 128].
+// Turns 3 GEMVs + 4 norm/rope kernels into 1 GEMV + 1 tiny fused kernel!
+// Grid: dim3(20, M), Block: 128 threads (1 thread per head_dim element).
+__global__ void dflash2_split_qkv_norm_rope_kernel(
+    const __nv_bfloat16* __restrict__ qkv,       // [M, 2560]
+    const __nv_bfloat16* __restrict__ q_norm_w,  // [128] (1-centered)
+    const __nv_bfloat16* __restrict__ k_norm_w,  // [128] (1-centered)
+    __nv_bfloat16* __restrict__ q_out,           // [M, 16, 128]
+    __nv_bfloat16* __restrict__ k_out,           // [M, 2, 128]
+    __nv_bfloat16* __restrict__ v_out,           // [M, 2, 128]
+    int pos_anchor, const int32_t* __restrict__ d_pos_ptr,
+    double rope_theta, float eps)
+{
+    constexpr int D = 128;
+    constexpr int HALF_ROT = 64;
+    constexpr int QKV_STRIDE = 2560;
+    const int head_id = blockIdx.x; // 0..15=Q, 16..17=K, 18..19=V
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+
+    const __nv_bfloat16* row = qkv + (size_t)m * QKV_STRIDE;
+    if (head_id >= 18) {
+        int vh = head_id - 18;
+        v_out[((size_t)m * 2 + vh) * D + d] = row[2304 + vh * D + d];
+        return;
+    }
+
+    const bool is_q = (head_id < 16);
+    const __nv_bfloat16* src = is_q ? (row + head_id * D) : (row + 2048 + (head_id - 16) * D);
+    const __nv_bfloat16* nw = is_q ? q_norm_w : k_norm_w;
+    __nv_bfloat16* dst = is_q ? (q_out + ((size_t)m * 16 + head_id) * D)
+                              : (k_out + ((size_t)m * 2 + (head_id - 16)) * D);
+
+    __shared__ float s_red[4];
+    __shared__ float s_norm[D];
+    const int warp_id = d >> 5;
+    const int lane_id = d & 31;
+
+    float xv = __bfloat162float(src[d]);
+    float sq = warp_reduce_sum(xv * xv);
+    if (lane_id == 0) s_red[warp_id] = sq;
+    __syncthreads();
+    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    float inv_rms = rsqrtf(tot / (float)D + eps);
+    float normed = __bfloat162float(__float2bfloat16(xv * inv_rms * __bfloat162float(nw[d])));
+    s_norm[d] = normed;
+    __syncthreads();
+
+    const int base_pos = d_pos_ptr ? *d_pos_ptr : pos_anchor;
+    const double pos = (double)(base_pos + m);
+    const int i = (d < HALF_ROT) ? d : (d - HALF_ROT);
+    const double inv_freq = 1.0 / pow(rope_theta, (double)(2 * i) / (double)D);
+    const double angle = pos * inv_freq;
+    const float c = __bfloat162float(__float2bfloat16((float)cos(angle)));
+    const float s = __bfloat162float(__float2bfloat16((float)sin(angle)));
+    const float x1 = s_norm[i];
+    const float x2 = s_norm[i + HALF_ROT];
+    dst[d] = __float2bfloat16((d < HALF_ROT) ? (x1 * c - x2 * s) : (x2 * c + x1 * s));
 }
 
 // Store [M, 2, 128] K/V into sliding-window ring buffer [W=2048, 2, 128]
@@ -70,7 +357,7 @@ __global__ void dflash2_store_ctx_kv_kernel(
 // Each token t in [0..7] attends to context KV [max(0, pos_anchor + t - (W-1)) .. pos_anchor - 1]
 // PLUS block KV [0 .. t]!
 // Grid: (16, M=8), Block: 128 (1 thread per head_dim element).
-constexpr int DF_GQA_SPLITS = 16; // 2 KV heads x 16 splits = 32 CTAs (8x-dedup multi-query, fits s_qsa_part_* [8*16*29]!)
+constexpr int DF_GQA_SPLITS = 29; // 2 KV heads x 29 splits = 58 CTAs = 100% L4 SMs (fits s_qsa_part_* [8*16*29]!)
 
 // 8x-Deduplicated Multi-Query FlashDecoding Split-K causal sliding-window GQA for DFlash2 (M=8, 16 Q, 2 KV, D=128).
 // Loads each K/V vector ONCE into SMEM across ALL 8 query tokens x 8 Q heads (= 64 queries per KV load!).
@@ -302,6 +589,33 @@ __global__ void dflash2_swiglu_kernel(
     if (i < n) out[i] = __float2bfloat16(silu_f32(__bfloat162float(g[i])) * __bfloat162float(u[i]));
 }
 
+// Vectorized (uint4 = 8 BF16s/thread) SwiGLU over packed gate_up [M, 2*I] -> out [M, I] (out-of-place!).
+__global__ void dflash2_swiglu_packed_kernel(
+    const __nv_bfloat16* __restrict__ gu,   // [M, 2*I]
+    __nv_bfloat16* __restrict__ out,        // [M, I]
+    int M, int I)
+{
+    const int i8 = I >> 3;
+    const int idx8 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx8 >= M * i8) return;
+    const int m = idx8 / i8;
+    const int c8 = idx8 % i8;
+    const uint4* row = reinterpret_cast<const uint4*>(gu + (size_t)m * (2 * I));
+    uint4 gv = row[c8];
+    uint4 uv = row[i8 + c8];
+    const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+    const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+    uint4 ov;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 gf = __bfloat1622float2(gp[j]);
+        float2 uf = __bfloat1622float2(up[j]);
+        op[j] = __floats2bfloat162_rn(silu_f32(gf.x) * uf.x, silu_f32(gf.y) * uf.y);
+    }
+    reinterpret_cast<uint4*>(out)[idx8] = ov;
+}
+
 inline void dflash2_linear(
     const __nv_bfloat16* X,
     const FP8Block128Weight& wf,
@@ -357,6 +671,7 @@ inline void launch_dflash2_materialize_ctx_kv(
 
 // Execute 5-layer DFlash2 draft block forward pass on [block_size=8, 2048] embeddings.
 // Outputs final hidden states for the 7 proposal positions [1..7] -> `out_pred_h [7, 2048]`.
+// Optional `sc_qkv [8, 2560]` and `sc_gu [8, 12288]` enable packed single-GEMV QKV and gate_up paths!
 inline void launch_dflash2_draft_block(
     __nv_bfloat16* d_block_embeds,    // [8, 2048] (overwritten as residual stream!)
     const DFlash2Weights& D,
@@ -373,45 +688,53 @@ inline void launch_dflash2_draft_block(
     __nv_bfloat16* out_pred_h,        // [7, 2048] (slots 1..7!)
     int pos_anchor,
     cudaStream_t stream,
-    float* sc_part_m = nullptr,       // [8 * 16 * 3]
-    float* sc_part_l = nullptr,       // [8 * 16 * 3]
-    float* sc_part_o = nullptr,       // [8 * 16 * 3 * 128]
-    const int32_t* d_pos_ptr = nullptr)
+    float* sc_part_m = nullptr,       // [8 * 16 * 29]
+    float* sc_part_l = nullptr,       // [8 * 16 * 29]
+    float* sc_part_o = nullptr,       // [8 * 16 * 29 * 128]
+    const int32_t* d_pos_ptr = nullptr,
+    __nv_bfloat16* sc_qkv = nullptr,  // optional [8, 2560] for packed QKV GEMV
+    __nv_bfloat16* sc_gu = nullptr)   // optional [8, 12288] for packed gate_up GEMV
 {
     const auto& c = D.cfg;
     const int M = c.block_size; // 8
     const int H = c.hidden_size; // 2048
     const int I = c.intermediate_size; // 6144
     const int conv_out = 2 * c.conv_kernel_size * c.conv_num_groups; // 512
+    const bool vec_conv = ((H & 7) == 0) && ((c.conv_group_size & 7) == 0);
+    const int conv_grid = vec_conv ? ((M * (H >> 3) + 255) / 256) : ((M * H + 255) / 256);
 
     __nv_bfloat16* res = d_block_embeds;
-    __nv_bfloat16* prev_sub = nullptr; // output of previous sublayer to fold into next rmsnorm
+
+    // Pre-attn norm for layer 0 (layers 1..4 fuse mlp_conv(side=1) + res + next input_layernorm!)
+    launch_rmsnorm_1centered(res, D.layers[0].input_layernorm, sc_x, M, H, c.rms_norm_eps, stream, nullptr);
 
     for (int l = 0; l < c.num_hidden_layers; ++l) {
         const auto& lw = D.layers[l];
 
-        // 1. Pre-attn norm (with residual add for l > 0)
-        if (prev_sub == nullptr) {
-            launch_rmsnorm_1centered(res, lw.input_layernorm, sc_x, M, H, c.rms_norm_eps, stream, nullptr);
-        } else {
-            launch_rmsnorm_1centered(prev_sub, lw.input_layernorm, sc_x, M, H, c.rms_norm_eps, stream, res);
-        }
-
-        // 2. attention_conv.prepare
+        // 1. attention_conv.prepare
         detail::dflash2_linear(sc_x, lw.attn_conv.kernel_proj_fp8, lw.attn_conv.kernel_proj_bf16, D.is_fp8,
                                sc_coeff, M, conv_out, H, stream);
-        detail::dflash2_grouped_conv_kernel<<<(M * H + 255) / 256, 256, 0, stream>>>(
+        detail::dflash2_grouped_conv_kernel<<<conv_grid, 256, 0, stream>>>(
             sc_x, sc_coeff, lw.attn_conv.base_kernel, sc_x_conv, M, H, 0, c.conv_num_groups, c.conv_group_size, M);
         CHECK_CUDA(cudaGetLastError());
 
-        // 3. Q, K, V -> QK norm -> RoPE -> causal sliding-window GQA -> o_proj
-        detail::dflash2_linear(sc_x_conv, lw.q_proj_fp8, lw.q_proj_bf16, D.is_fp8, sc_q, M, H, H, stream);
-        detail::dflash2_linear(sc_x_conv, lw.k_proj_fp8, lw.k_proj_bf16, D.is_fp8, sc_k, M, 256, H, stream);
-        detail::dflash2_linear(sc_x_conv, lw.v_proj_fp8, lw.v_proj_bf16, D.is_fp8, sc_v, M, 256, H, stream);
-        launch_rmsnorm_1centered(sc_q, lw.q_norm, sc_q, M * 16, 128, c.rms_norm_eps, stream);
-        launch_rmsnorm_1centered(sc_k, lw.k_norm, sc_k, M * 2,  128, c.rms_norm_eps, stream);
-        launch_partial_rope(sc_q, M, 16, 128, 128, pos_anchor, c.rope_theta, stream, 1, d_pos_ptr);
-        launch_partial_rope(sc_k, M,  2, 128, 128, pos_anchor, c.rope_theta, stream, 1, d_pos_ptr);
+        // 2. Q, K, V -> QK norm -> RoPE -> causal sliding-window GQA -> o_proj
+        if (D.is_fp8 && lw.qkv_proj_fp8.w != nullptr && sc_qkv != nullptr && H == 2048 && c.head_dim == 128 &&
+            c.num_attention_heads == 16 && c.num_key_value_heads == 2) {
+            detail::dflash2_linear(sc_x_conv, lw.qkv_proj_fp8, nullptr, true, sc_qkv, M, 2560, H, stream);
+            detail::dflash2_split_qkv_norm_rope_kernel<<<dim3(20, M), 128, 0, stream>>>(
+                sc_qkv, lw.q_norm, lw.k_norm, sc_q, sc_k, sc_v,
+                pos_anchor, d_pos_ptr, (double)c.rope_theta, c.rms_norm_eps);
+            CHECK_CUDA(cudaGetLastError());
+        } else {
+            detail::dflash2_linear(sc_x_conv, lw.q_proj_fp8, lw.q_proj_bf16, D.is_fp8, sc_q, M, H, H, stream);
+            detail::dflash2_linear(sc_x_conv, lw.k_proj_fp8, lw.k_proj_bf16, D.is_fp8, sc_k, M, 256, H, stream);
+            detail::dflash2_linear(sc_x_conv, lw.v_proj_fp8, lw.v_proj_bf16, D.is_fp8, sc_v, M, 256, H, stream);
+            launch_rmsnorm_1centered(sc_q, lw.q_norm, sc_q, M * 16, 128, c.rms_norm_eps, stream);
+            launch_rmsnorm_1centered(sc_k, lw.k_norm, sc_k, M * 2,  128, c.rms_norm_eps, stream);
+            launch_partial_rope(sc_q, M, 16, 128, 128, pos_anchor, c.rope_theta, stream, 1, d_pos_ptr);
+            launch_partial_rope(sc_k, M,  2, 128, 128, pos_anchor, c.rope_theta, stream, 1, d_pos_ptr);
+        }
 
         if (sc_part_m && sc_part_l && sc_part_o) {
             detail::dflash2_block_gqa_flash_stage1_kernel<<<dim3(2, detail::DF_GQA_SPLITS), 256, 0, stream>>>(
@@ -429,33 +752,62 @@ inline void launch_dflash2_draft_block(
 
         detail::dflash2_linear(sc_x_conv, lw.o_proj_fp8, lw.o_proj_bf16, D.is_fp8, sc_x, M, H, H, stream);
 
-        // 4. attention_conv.finish -> post_attention_layernorm (with residual add!)
-        detail::dflash2_grouped_conv_kernel<<<(M * H + 255) / 256, 256, 0, stream>>>(
-            sc_x, sc_coeff, lw.attn_conv.base_kernel, sc_x_conv, M, H, 1, c.conv_num_groups, c.conv_group_size, M);
-        CHECK_CUDA(cudaGetLastError());
-        launch_rmsnorm_1centered(sc_x_conv, lw.post_attention_layernorm, sc_x, M, H, c.rms_norm_eps, stream, res);
+        // 3. Fused attention_conv.finish (side=1) + residual add + post_attention_layernorm!
+        if (vec_conv) {
+            detail::dflash2_grouped_conv_side1_rmsnorm_res_kernel<<<M, 256, 0, stream>>>(
+                sc_x, sc_coeff, lw.attn_conv.base_kernel, lw.post_attention_layernorm,
+                res, sc_x, 0, H, c.conv_num_groups, c.conv_group_size, M, c.rms_norm_eps);
+            CHECK_CUDA(cudaGetLastError());
+        } else {
+            detail::dflash2_grouped_conv_kernel<<<conv_grid, 256, 0, stream>>>(
+                sc_x, sc_coeff, lw.attn_conv.base_kernel, sc_x_conv, M, H, 1, c.conv_num_groups, c.conv_group_size, M);
+            CHECK_CUDA(cudaGetLastError());
+            launch_rmsnorm_1centered(sc_x_conv, lw.post_attention_layernorm, sc_x, M, H, c.rms_norm_eps, stream, res);
+        }
 
-        // 5. mlp_conv.prepare -> SwiGLU -> mlp_conv.finish
+        // 4. mlp_conv.prepare -> SwiGLU -> mlp_conv.finish
         detail::dflash2_linear(sc_x, lw.mlp_conv.kernel_proj_fp8, lw.mlp_conv.kernel_proj_bf16, D.is_fp8,
                                sc_coeff, M, conv_out, H, stream);
-        detail::dflash2_grouped_conv_kernel<<<(M * H + 255) / 256, 256, 0, stream>>>(
+        detail::dflash2_grouped_conv_kernel<<<conv_grid, 256, 0, stream>>>(
             sc_x, sc_coeff, lw.mlp_conv.base_kernel, sc_x_conv, M, H, 0, c.conv_num_groups, c.conv_group_size, M);
         CHECK_CUDA(cudaGetLastError());
 
-        detail::dflash2_linear(sc_x_conv, lw.gate_proj_fp8, lw.gate_proj_bf16, D.is_fp8, sc_g, M, I, H, stream);
-        detail::dflash2_linear(sc_x_conv, lw.up_proj_fp8,   lw.up_proj_bf16,   D.is_fp8, sc_u, M, I, H, stream);
-        detail::dflash2_swiglu_kernel<<<(M * I + 255) / 256, 256, 0, stream>>>(sc_g, sc_u, sc_g, M * I);
-        CHECK_CUDA(cudaGetLastError());
+        if (D.is_fp8 && lw.gate_up_proj_fp8.w != nullptr && sc_gu != nullptr && ((I & 7) == 0)) {
+            detail::dflash2_linear(sc_x_conv, lw.gate_up_proj_fp8, nullptr, true, sc_gu, M, 2 * I, H, stream);
+            detail::dflash2_swiglu_packed_kernel<<<(M * (I >> 3) + 255) / 256, 256, 0, stream>>>(
+                sc_gu, sc_g, M, I);
+            CHECK_CUDA(cudaGetLastError());
+        } else {
+            detail::dflash2_linear(sc_x_conv, lw.gate_proj_fp8, lw.gate_proj_bf16, D.is_fp8, sc_g, M, I, H, stream);
+            detail::dflash2_linear(sc_x_conv, lw.up_proj_fp8,   lw.up_proj_bf16,   D.is_fp8, sc_u, M, I, H, stream);
+            detail::dflash2_swiglu_kernel<<<(M * I + 255) / 256, 256, 0, stream>>>(sc_g, sc_u, sc_g, M * I);
+            CHECK_CUDA(cudaGetLastError());
+        }
         detail::dflash2_linear(sc_g, lw.down_proj_fp8, lw.down_proj_bf16, D.is_fp8, sc_x, M, H, I, stream);
 
-        detail::dflash2_grouped_conv_kernel<<<(M * H + 255) / 256, 256, 0, stream>>>(
-            sc_x, sc_coeff, lw.mlp_conv.base_kernel, sc_x_conv, M, H, 1, c.conv_num_groups, c.conv_group_size, M);
-        CHECK_CUDA(cudaGetLastError());
-        prev_sub = sc_x_conv;
+        // 5. Fused mlp_conv.finish (side=1) + residual add + next layer's input_layernorm (or final norm on rows 1..7!)
+        if (vec_conv) {
+            if (l + 1 < c.num_hidden_layers) {
+                detail::dflash2_grouped_conv_side1_rmsnorm_res_kernel<<<M, 256, 0, stream>>>(
+                    sc_x, sc_coeff, lw.mlp_conv.base_kernel, D.layers[l + 1].input_layernorm,
+                    res, sc_x, 0, H, c.conv_num_groups, c.conv_group_size, M, c.rms_norm_eps);
+            } else {
+                detail::dflash2_grouped_conv_side1_rmsnorm_res_kernel<<<M - 1, 256, 0, stream>>>(
+                    sc_x, sc_coeff, lw.mlp_conv.base_kernel, D.norm,
+                    res, out_pred_h, 1, H, c.conv_num_groups, c.conv_group_size, M, c.rms_norm_eps);
+            }
+            CHECK_CUDA(cudaGetLastError());
+        } else {
+            detail::dflash2_grouped_conv_kernel<<<conv_grid, 256, 0, stream>>>(
+                sc_x, sc_coeff, lw.mlp_conv.base_kernel, sc_x_conv, M, H, 1, c.conv_num_groups, c.conv_group_size, M);
+            CHECK_CUDA(cudaGetLastError());
+            if (l + 1 < c.num_hidden_layers) {
+                launch_rmsnorm_1centered(sc_x_conv, D.layers[l + 1].input_layernorm, sc_x, M, H, c.rms_norm_eps, stream, res);
+            } else {
+                launch_rmsnorm_1centered(sc_x_conv + H, D.norm, out_pred_h, M - 1, H, c.rms_norm_eps, stream, res + H);
+            }
+        }
     }
-
-    // Final norm(prev_sub, residual) directly on proposal rows [1..7] -> out_pred_h (zero DtoD copy!)
-    launch_rmsnorm_1centered(prev_sub + H, D.norm, out_pred_h, M - 1, H, c.rms_norm_eps, stream, res + H);
 }
 
 // Host-side exact CandidateSelector greedy path walk (tiny: 7 slots x 16 x 16 x 256 = 0.05 ms on CPU!).

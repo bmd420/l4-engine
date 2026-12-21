@@ -65,9 +65,17 @@ NB_MODULE(_l4_engine, m) {
         .def_rw("dflash2_dir", &l4::RunnerOptions::dflash2_dir)
         .def_rw("dflash2_fp8", &l4::RunnerOptions::dflash2_fp8)
         .def_rw("dflash2_shortlist", &l4::RunnerOptions::dflash2_shortlist)
+        .def_rw("dflash2_shortlist_nvfp4", &l4::RunnerOptions::dflash2_shortlist_nvfp4)
         .def_rw("dflash2_shortlist_size", &l4::RunnerOptions::dflash2_shortlist_size)
         .def_rw("dflash2_adaptive_verify", &l4::RunnerOptions::dflash2_adaptive_verify)
         .def_rw("dflash2_tap_hc_mean", &l4::RunnerOptions::dflash2_tap_hc_mean)
+        .def_rw("overlap_commit_full_head", &l4::RunnerOptions::overlap_commit_full_head)
+        .def_rw("use_side_stream", &l4::RunnerOptions::use_side_stream)
+        .def_rw("use_gdn_tc", &l4::RunnerOptions::use_gdn_tc)
+        .def_rw("use_qsa_fa2", &l4::RunnerOptions::use_qsa_fa2)
+        .def_rw("moe_spec_budget", &l4::RunnerOptions::moe_spec_budget)
+        .def_rw("moe_spec_exact_slots", &l4::RunnerOptions::moe_spec_exact_slots)
+        .def_rw("moe_spec_conf_thresh", &l4::RunnerOptions::moe_spec_conf_thresh)
         .def_rw("http_streams", &l4::RunnerOptions::http_streams)
         .def_rw("hf_token", &l4::RunnerOptions::hf_token);
 
@@ -94,6 +102,8 @@ NB_MODULE(_l4_engine, m) {
         .def_ro("spec_draft_ms", &l4::StepTiming::spec_draft_ms)
         .def_ro("spec_verify_ms", &l4::StepTiming::spec_verify_ms)
         .def_ro("spec_commit_ms", &l4::StepTiming::spec_commit_ms)
+        .def_ro("moe_spec_avg_active_experts", &l4::StepTiming::moe_spec_avg_active_experts)
+        .def_ro("moe_spec_avg_total_experts", &l4::StepTiming::moe_spec_avg_total_experts)
         .def_prop_ro("prefill_tok_s", [](const l4::StepTiming& t) {
             return (t.prefill_ms > 0.0) ? (t.prefill_tokens / (t.prefill_ms / 1000.0)) : 0.0;
         })
@@ -125,6 +135,12 @@ NB_MODULE(_l4_engine, m) {
         .def("set_dflash2_adaptive_verify", &l4::Qwen4Runner::set_dflash2_adaptive_verify, nb::arg("on"))
         .def("set_dflash2_shortlist", &l4::Qwen4Runner::set_dflash2_shortlist, nb::arg("on"), nb::call_guard<nb::gil_scoped_release>())
         .def("set_use_cuda_graph", &l4::Qwen4Runner::set_use_cuda_graph, nb::arg("on"))
+        .def("set_use_side_stream", &l4::Qwen4Runner::set_use_side_stream, nb::arg("on"), nb::call_guard<nb::gil_scoped_release>())
+        .def("set_use_gdn_tc", &l4::Qwen4Runner::set_use_gdn_tc, nb::arg("on"))
+        .def("set_use_qsa_fa2", &l4::Qwen4Runner::set_use_qsa_fa2, nb::arg("on"))
+        .def("set_overlap_commit_full_head", &l4::Qwen4Runner::set_overlap_commit_full_head, nb::arg("on"))
+        .def("set_moe_spec_budget", &l4::Qwen4Runner::set_moe_spec_budget,
+             nb::arg("budget"), nb::arg("exact_slots") = 1, nb::arg("conf_thresh") = 0.70f)
         .def("save_prefix_checkpoint", &l4::Qwen4Runner::save_prefix_checkpoint, nb::call_guard<nb::gil_scoped_release>())
         .def("restore_prefix_checkpoint", &l4::Qwen4Runner::restore_prefix_checkpoint, nb::call_guard<nb::gil_scoped_release>())
         .def("has_prefix_checkpoint", &l4::Qwen4Runner::has_prefix_checkpoint)
