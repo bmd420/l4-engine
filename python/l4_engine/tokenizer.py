@@ -13,6 +13,8 @@ from typing import Any, Sequence
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
+from .tool_calls import normalize_messages_for_template
+
 
 DEFAULT_STOP_TOKEN_IDS: tuple[int, ...] = (248046, 248044)  # <|im_end|>, <|endoftext|>
 
@@ -203,6 +205,63 @@ def split_thinking_ids(
     return reasoning_ids, content_ids, saw_think_tok
 
 
+def split_thinking_and_tool_ids(
+    token_ids: Sequence[int],
+    think_start_id: int | None,
+    think_end_id: int | None,
+    tool_call_start_id: int | None,
+    tool_call_end_id: int | None,
+    *,
+    parse_thinking: bool = True,
+    parse_tools: bool = False,
+    started_in_thinking: bool = False,
+) -> tuple[list[int], list[int], list[list[int]], list[int], bool, bool]:
+    """Split token IDs on special <think>/<\\/think> and <tool_call>/<\\/tool_call> tokens."""
+    reasoning_ids: list[int] = []
+    content_ids: list[int] = []
+    tool_bodies_ids: list[list[int]] = []
+    cur_tool_ids: list[int] = []
+
+    in_think = parse_thinking and started_in_thinking
+    in_tool = False
+    saw_think_tok = False
+    saw_tool_tok = False
+
+    for raw in token_ids:
+        tid = int(raw)
+        if parse_thinking and not in_tool:
+            if think_start_id is not None and tid == think_start_id:
+                saw_think_tok = True
+                in_think = True
+                continue
+            if think_end_id is not None and tid == think_end_id:
+                saw_think_tok = True
+                in_think = False
+                continue
+        if in_think:
+            reasoning_ids.append(tid)
+            continue
+        if parse_tools:
+            if not in_tool and tool_call_start_id is not None and tid == tool_call_start_id:
+                saw_tool_tok = True
+                in_tool = True
+                cur_tool_ids = []
+                continue
+            if in_tool and tool_call_end_id is not None and tid == tool_call_end_id:
+                saw_tool_tok = True
+                tool_bodies_ids.append(cur_tool_ids)
+                cur_tool_ids = []
+                in_tool = False
+                continue
+        if in_tool:
+            cur_tool_ids.append(tid)
+        else:
+            content_ids.append(tid)
+
+    unclosed_tool_ids = cur_tool_ids if in_tool else []
+    return reasoning_ids, content_ids, tool_bodies_ids, unclosed_tool_ids, saw_think_tok, saw_tool_tok
+
+
 class Qwen4Tokenizer:
     """Zero-PyTorch Rust `tokenizers` + Jinja2 wrapper matching Qwen4's tokenizer-compat protocol."""
 
@@ -217,6 +276,8 @@ class Qwen4Tokenizer:
         tok_to_id = getattr(tokenizer, "token_to_id", None)
         self.think_start_id: int | None = tok_to_id("<think>") if callable(tok_to_id) else None
         self.think_end_id: int | None = tok_to_id("</think>") if callable(tok_to_id) else None
+        self.tool_call_start_id: int | None = tok_to_id("<tool_call>") if callable(tok_to_id) else None
+        self.tool_call_end_id: int | None = tok_to_id("</tool_call>") if callable(tok_to_id) else None
 
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False)
@@ -301,8 +362,9 @@ class Qwen4Tokenizer:
         elif enable_thinking is True and eff == "off":
             eff = "high"
 
+        norm_messages = normalize_messages_for_template(messages)
         rendered = self._template.render(
-            messages=list(messages),
+            messages=norm_messages,
             tools=list(tools) if tools else None,
             add_generation_prompt=add_generation_prompt,
             reasoning_effort=eff,

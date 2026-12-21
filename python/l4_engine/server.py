@@ -15,6 +15,7 @@ import uuid
 from typing import Any
 
 from .engine import DEFAULT_DFLASH2_REPO, DEFAULT_MODEL_REPO, EngineConfig, Qwen4Engine
+from .tool_calls import build_tool_schema_map
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -278,13 +279,24 @@ def _make_handler(
             reasoning_effort = body.get("reasoning_effort") or "off"
             enable_thinking = body.get("enable_thinking")
             tools = body.get("tools")
+            if tools is not None and (not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools)):
+                raise ValueError("`tools` must be a list of objects")
+            tool_choice = body.get("tool_choice")
+            if tool_choice == "none" or not tools:
+                effective_tools = None
+                parse_tools = False
+                tool_schemas = None
+            else:
+                effective_tools = tools
+                parse_tools = True
+                tool_schemas = build_tool_schema_map(effective_tools)
 
             prompt_ids, started_in_thinking = engine.tokenizer.encode_chat(
                 messages,
                 add_generation_prompt=True,
                 reasoning_effort=reasoning_effort,
                 enable_thinking=enable_thinking,
-                tools=tools,
+                tools=effective_tools,
             )
             if len(prompt_ids) > prompt_limit:
                 raise ValueError(f"Prompt length {len(prompt_ids)} exceeds limit ({prompt_limit} tokens)")
@@ -304,10 +316,17 @@ def _make_handler(
                     stop_token_ids=None,
                     parse_thinking=True,
                     started_in_thinking=started_in_thinking,
+                    parse_tools=parse_tools,
+                    tool_schemas=tool_schemas,
                 )
-                msg: dict[str, Any] = {"role": "assistant", "content": res.text}
+                msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": (res.text if (res.text or not res.tool_calls) else None),
+                }
                 if res.reasoning_content:
                     msg["reasoning_content"] = res.reasoning_content
+                if res.tool_calls:
+                    msg["tool_calls"] = res.tool_calls
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -347,7 +366,56 @@ def _make_handler(
                     stop=sp["stop"],
                     parse_thinking=True,
                     started_in_thinking=started_in_thinking,
+                    parse_tools=parse_tools,
+                    tool_schemas=tool_schemas,
                 ):
+                    if ev.get("tool_call") is not None:
+                        tc = ev["tool_call"]
+                        idx = int(ev.get("tool_call_index", 0))
+                        hdr_delta: dict[str, Any] = {}
+                        if first:
+                            hdr_delta["role"] = "assistant"
+                            first = False
+                        hdr_delta["tool_calls"] = [
+                            {
+                                "index": idx,
+                                "id": tc["id"],
+                                "type": tc["type"],
+                                "function": {"name": tc["function"]["name"], "arguments": ""},
+                            }
+                        ]
+                        hdr_chunk: dict[str, Any] = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": hdr_delta, "finish_reason": None}],
+                        }
+                        if not self._write_sse(hdr_chunk):
+                            return
+                        arg_chunk: dict[str, Any] = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": idx,
+                                                "function": {"arguments": tc["function"]["arguments"]},
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        if not self._write_sse(arg_chunk):
+                            return
+                        continue
                     delta: dict[str, Any] = {}
                     if first:
                         delta["role"] = "assistant"

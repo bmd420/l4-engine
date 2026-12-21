@@ -132,7 +132,22 @@ class _MockEngine:
     def health(self):
         return {"version": "0.3.1", "dflash2": True, "max_seq_len": self.config.max_seq_len}
 
-    def _generate_from_ids(self, prompt_ids, *, max_tokens, temperature, top_p, top_k, seed, stop, stop_token_ids, parse_thinking, started_in_thinking):
+    def _generate_from_ids(
+        self,
+        prompt_ids,
+        *,
+        max_tokens,
+        temperature,
+        top_p,
+        top_k,
+        seed,
+        stop,
+        stop_token_ids,
+        parse_thinking,
+        started_in_thinking,
+        parse_tools=False,
+        tool_schemas=None,
+    ):
         self.entered_event.set()
         if self.hold_event is not None:
             self.hold_event.wait(timeout=5.0)
@@ -335,6 +350,357 @@ class TestDetokenizerAndStops(unittest.TestCase):
                 c3.append(ev["content"])
         self.assertEqual("".join(r3), "hmm")
         self.assertEqual("".join(c3), "pre ans")
+
+
+class TestToolCalls(unittest.TestCase):
+    class _SpecialToolTok(_ByteTokenizer):
+        THINK_S = 1001
+        THINK_E = 1002
+        TC_S = 248058
+        TC_E = 248059
+
+        def token_to_id(self, s: str):
+            return {
+                "<think>": self.THINK_S,
+                "</think>": self.THINK_E,
+                "<tool_call>": self.TC_S,
+                "</tool_call>": self.TC_E,
+            }.get(s)
+
+        def decode(self, ids, skip_special_tokens=True):
+            raw = bytearray()
+            for tid in ids:
+                if tid in (self._buf_special, self.THINK_S, self.THINK_E, self.TC_S, self.TC_E):
+                    if not skip_special_tokens:
+                        tag = {
+                            self.THINK_S: b"<think>",
+                            self.THINK_E: b"</think>",
+                            self.TC_S: b"<tool_call>",
+                            self.TC_E: b"</tool_call>",
+                        }.get(tid, b"<eos>")
+                        raw.extend(tag)
+                else:
+                    raw.append(tid & 0xFF)
+            return raw.decode("utf-8", errors="replace")
+
+    class _SeqRunner(_MockRunner):
+        def __init__(self, out_ids):
+            self._out = out_ids
+
+        def generate(self, prompt_ids, sp, cb):
+            if cb is not None:
+                for t in self._out:
+                    if not cb(t):
+                        break
+            return self._out, stub.StepTiming()
+
+    def _make_engine(self, out_ids, plain_tok: bool = False):
+        from l4_engine.engine import Qwen4Engine
+        from l4_engine.tokenizer import Qwen4Tokenizer
+
+        raw_tok = _ByteTokenizer() if plain_tok else self._SpecialToolTok()
+        qtok = Qwen4Tokenizer(raw_tok, "{{ '<|im_start|>assistant\\n' }}")
+        eng = object.__new__(Qwen4Engine)
+        eng._lock = threading.Lock()
+        eng.tokenizer = qtok
+        eng.runner = self._SeqRunner(out_ids)
+        return eng
+
+    def test_special_tool_call_non_stream_and_stream(self) -> None:
+        from l4_engine.tool_calls import build_tool_schema_map
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "shell",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "timeout": {"type": "integer"},
+                            "dry_run": {"type": "boolean"},
+                            "tags": {"type": "array"},
+                            "meta": {"type": "object"},
+                            "code": {"type": "string"},
+                        },
+                    },
+                },
+            }
+        ]
+        schemas = build_tool_schema_map(tools)
+        T = self._SpecialToolTok
+        body = (
+            b"<function=shell>\n"
+            b"<parameter=command>\nGet-ChildItem -Force\ngit status --short\n</parameter>\n"
+            b"<parameter=timeout>\n42\n</parameter>\n"
+            b"<parameter=dry_run>\ntrue\n</parameter>\n"
+            b"<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n"
+            b"<parameter=meta>\n{\"k\": 1}\n</parameter>\n"
+            b"<parameter=code>\n123\n</parameter>\n"
+            b"</function>"
+        )
+        ids = (
+            [T.THINK_S]
+            + list(b"I will inspect ")
+            + [T.TC_S] + list(b"<function=fake></function>") + [T.TC_E]
+            + [T.THINK_E]
+            + list(b"\nChecking repo.\n")
+            + [T.TC_S]
+            + list(body)
+            + [T.TC_E]
+            + [248046]
+        )
+        eng = self._make_engine(ids)
+
+        # Non-streaming
+        res = eng._generate_from_ids(
+            [1], max_tokens=512, temperature=0.0, top_p=1.0, top_k=20, seed=0,
+            stop=None, stop_token_ids=None, parse_thinking=True, started_in_thinking=False,
+            parse_tools=True, tool_schemas=schemas,
+        )
+        self.assertEqual(res.finish_reason, "tool_calls")
+        self.assertEqual(res.reasoning_content, "I will inspect <function=fake></function>")
+        self.assertEqual(res.text.strip(), "Checking repo.")
+        self.assertNotIn("<function=", res.text)
+        self.assertEqual(len(res.tool_calls), 1)
+        tc = res.tool_calls[0]
+        self.assertTrue(tc["id"].startswith("call_"))
+        self.assertEqual(tc["type"], "function")
+        self.assertEqual(tc["function"]["name"], "shell")
+        args = json.loads(tc["function"]["arguments"])
+        self.assertEqual(
+            args,
+            {
+                "command": "Get-ChildItem -Force\ngit status --short",
+                "timeout": 42,
+                "dry_run": True,
+                "tags": ["a", "b"],
+                "meta": {"k": 1},
+                "code": "123",
+            },
+        )
+
+        # Streaming
+        r_out, c_out, tcs, finish = [], [], [], None
+        for ev in eng.stream_ids(
+            [1], max_tokens=512, parse_thinking=True, started_in_thinking=False,
+            parse_tools=True, tool_schemas=schemas,
+        ):
+            if ev.get("reasoning_content"):
+                r_out.append(ev["reasoning_content"])
+            if ev.get("content"):
+                c_out.append(ev["content"])
+            if ev.get("tool_call") is not None:
+                tcs.append((ev["tool_call_index"], ev["tool_call"]))
+            if ev.get("finish_reason") is not None:
+                finish = ev["finish_reason"]
+        self.assertEqual("".join(r_out), "I will inspect <function=fake></function>")
+        self.assertEqual("".join(c_out).strip(), "Checking repo.")
+        self.assertEqual(finish, "tool_calls")
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0][0], 0)
+        self.assertEqual(json.loads(tcs[0][1]["function"]["arguments"]), args)
+
+    def test_multiple_tool_calls_and_plain_split(self) -> None:
+        T = self._SpecialToolTok
+        ids = (
+            [T.TC_S] + list(b"<function=pwd>\n</function>") + [T.TC_E]
+            + [T.TC_S] + list(b"<function=ls>\n<parameter=path>\n.\n</parameter>\n</function>") + [T.TC_E]
+            + [248046]
+        )
+        eng = self._make_engine(ids)
+        tcs = []
+        for ev in eng.stream_ids([1], max_tokens=256, parse_thinking=True, parse_tools=True):
+            if ev.get("tool_call") is not None:
+                tcs.append((ev["tool_call_index"], ev["tool_call"]))
+        self.assertEqual([i for i, _ in tcs], [0, 1])
+        self.assertNotEqual(tcs[0][1]["id"], tcs[1][1]["id"])
+        self.assertEqual(tcs[0][1]["function"]["name"], "pwd")
+        self.assertEqual(json.loads(tcs[0][1]["function"]["arguments"]), {})
+        self.assertEqual(tcs[1][1]["function"]["name"], "ls")
+        self.assertEqual(json.loads(tcs[1][1]["function"]["arguments"]), {"path": "."})
+
+        # Plain-text <tool_call> split across tokens
+        plain_ids = list(b"ok <tool_") + list(b"call><function=echo><parameter=s>hi</parameter></function></tool_") + list(b"call>")
+        eng_plain = self._make_engine(plain_ids, plain_tok=True)
+        res = eng_plain._generate_from_ids(
+            [1], max_tokens=256, temperature=0.0, top_p=1.0, top_k=20, seed=0,
+            stop=None, stop_token_ids=None, parse_thinking=True, started_in_thinking=False,
+            parse_tools=True,
+        )
+        self.assertEqual(res.finish_reason, "tool_calls")
+        self.assertEqual(res.text.strip(), "ok")
+        self.assertEqual(len(res.tool_calls), 1)
+        p_tcs = []
+        p_content = []
+        for ev in eng_plain.stream_ids([1], max_tokens=256, parse_thinking=True, parse_tools=True):
+            if ev.get("content"):
+                p_content.append(ev["content"])
+            if ev.get("tool_call") is not None:
+                p_tcs.append(ev["tool_call"])
+        self.assertEqual("".join(p_content).strip(), "ok")
+        self.assertEqual(len(p_tcs), 1)
+
+    def test_truncated_tool_call_returns_length(self) -> None:
+        T = self._SpecialToolTok
+        ids = [T.TC_S] + list(b"<function=shell>\n<parameter=command>\nrm -rf ")
+        eng = self._make_engine(ids)
+        res = eng._generate_from_ids(
+            [1], max_tokens=len(ids), temperature=0.0, top_p=1.0, top_k=20, seed=0,
+            stop=None, stop_token_ids=None, parse_thinking=True, started_in_thinking=False,
+            parse_tools=True,
+        )
+        self.assertEqual(res.finish_reason, "length")
+        self.assertEqual(res.tool_calls, [])
+
+        tcs, finish = [], None
+        for ev in eng.stream_ids([1], max_tokens=len(ids), parse_thinking=True, parse_tools=True):
+            if ev.get("tool_call") is not None:
+                tcs.append(ev["tool_call"])
+            if ev.get("finish_reason") is not None:
+                finish = ev["finish_reason"]
+        self.assertEqual(finish, "length")
+        self.assertEqual(tcs, [])
+
+    def test_turn2_json_string_arguments_render_cleanly(self) -> None:
+        from l4_engine.tokenizer import Qwen4Tokenizer
+
+        tpl = (
+            "{%- for m in messages -%}"
+            "{%- if m.get('tool_calls') -%}"
+            "{%- for tc in m['tool_calls'] -%}"
+            "{%- set a = tc.function.get('arguments') -%}"
+            "{%- if a is mapping -%}"
+            "{%- for k, v in a | items -%}{{ tc.function.name }}:{{ k }}={{ v }};{%- endfor -%}"
+            "{%- else -%}{{ raise_exception('Unexpected argument types. Expected dict.') }}{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- endif -%}"
+            "{%- endfor -%}"
+        )
+        qtok = Qwen4Tokenizer(_ByteTokenizer(), tpl)
+        messages = [
+            {"role": "user", "content": "audit"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": '{"command": "git status"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_123", "content": "clean"},
+        ]
+        rendered, _ = qtok.render_chat_prompt(messages, add_generation_prompt=False)
+        self.assertEqual(rendered, "shell:command=git status;")
+        # Caller message dict must remain unmutated!
+        self.assertIsInstance(messages[1]["tool_calls"][0]["function"]["arguments"], str)
+
+    def test_server_tool_calls_http_and_sse(self) -> None:
+        class _ToolMockEngine(_MockEngine):
+            def __init__(self) -> None:
+                super().__init__()
+                self.last_tools = "unset"
+                self.last_parse_tools = None
+
+            def _generate_from_ids(self, prompt_ids, *, parse_tools=False, tool_schemas=None, **kwargs):
+                self.last_parse_tools = parse_tools
+                if parse_tools:
+                    return GenerationResult(
+                        text="",
+                        reasoning_content="need shell",
+                        tool_calls=[
+                            {
+                                "id": "call_abc",
+                                "type": "function",
+                                "function": {"name": "shell", "arguments": '{"command": "ls"}'},
+                            }
+                        ],
+                        token_ids=[1, 2],
+                        prompt_tokens=len(prompt_ids),
+                        completion_tokens=2,
+                        finish_reason="tool_calls",
+                    )
+                return super()._generate_from_ids(prompt_ids, parse_tools=False, tool_schemas=None, **kwargs)
+
+            def stream_ids(self, prompt_ids, *, parse_tools=False, tool_schemas=None, **kwargs):
+                self.last_parse_tools = parse_tools
+                yield {
+                    "reasoning_content": None,
+                    "content": None,
+                    "tool_call": {
+                        "id": "call_abc",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": '{"command": "ls"}'},
+                    },
+                    "tool_call_index": 0,
+                    "finish_reason": None,
+                }
+                yield {
+                    "reasoning_content": None,
+                    "content": None,
+                    "finish_reason": "tool_calls",
+                    "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": 2, "total_tokens": len(prompt_ids) + 2},
+                }
+
+        eng = _ToolMockEngine()
+        orig_ec = eng.tokenizer.encode_chat
+
+        def _spy_ec(messages, **kw):
+            eng.last_tools = kw.get("tools")
+            return orig_ec(messages, **kw)
+
+        eng.tokenizer = _MockTokenizer()
+        eng.tokenizer.encode_chat = _spy_ec
+
+        srv = create_server(eng, host="127.0.0.1", port=0, model_name="mock-qwen4", max_prompt_tokens=64)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            tools_payload = [{"type": "function", "function": {"name": "shell", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}]
+
+            def _post(body):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, r.read().decode("utf-8")
+
+            # Non-stream tool_calls
+            st, raw = _post({"messages": [{"role": "user", "content": "audit"}], "tools": tools_payload, "stream": False})
+            self.assertEqual(st, 200)
+            data = json.loads(raw)
+            self.assertEqual(data["choices"][0]["finish_reason"], "tool_calls")
+            self.assertIsNone(data["choices"][0]["message"]["content"])
+            self.assertEqual(data["choices"][0]["message"]["reasoning_content"], "need shell")
+            self.assertEqual(data["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "shell")
+
+            # Streaming SSE tool_calls (header + args + finish_reason="tool_calls")
+            st, sse = _post({"messages": [{"role": "user", "content": "audit"}], "tools": tools_payload, "stream": True})
+            self.assertEqual(st, 200)
+            self.assertIn('"finish_reason": "tool_calls"', sse)
+            self.assertIn('"role": "assistant"', sse)
+            self.assertIn('"arguments": ""', sse)
+            self.assertIn('"arguments": "{\\"command\\": \\"ls\\"}"', sse)
+            self.assertIn("data: [DONE]", sse)
+
+            # tool_choice="none" disables tools in prompt and parser
+            st, raw_none = _post({"messages": [{"role": "user", "content": "hi"}], "tools": tools_payload, "tool_choice": "none", "stream": False})
+            self.assertEqual(st, 200)
+            self.assertIsNone(eng.last_tools)
+            self.assertFalse(eng.last_parse_tools)
+            self.assertEqual(json.loads(raw_none)["choices"][0]["finish_reason"], "stop")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
 
 
 class TestServerHardening(unittest.TestCase):

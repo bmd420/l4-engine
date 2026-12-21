@@ -7,7 +7,8 @@ import threading
 from typing import Any, Iterator, Sequence
 
 from . import _l4_engine
-from .tokenizer import Qwen4Tokenizer, split_thinking, split_thinking_ids
+from .tokenizer import Qwen4Tokenizer, split_thinking, split_thinking_and_tool_ids
+from .tool_calls import build_tool_schema_map, extract_tool_calls_from_text, parse_tool_call_body
 
 
 def _partial_tag_suffix(text: str, tag: str) -> int:
@@ -91,6 +92,7 @@ class EngineConfig:
 class GenerationResult:
     text: str
     reasoning_content: str | None = None
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
     token_ids: list[int] = field(default_factory=list)
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -234,9 +236,16 @@ class Qwen4Engine:
         max_tokens: int,
         stop_ids: set[int],
         hit_stop_str: bool,
+        *,
+        has_tool_calls: bool = False,
+        truncated_tool_call: bool = False,
     ) -> str:
         if hit_stop_str:
             return "stop"
+        if truncated_tool_call:
+            return "length"
+        if has_tool_calls:
+            return "tool_calls"
         if token_ids and int(token_ids[-1]) in stop_ids:
             return "stop"
         if len(token_ids) >= max_tokens:
@@ -332,6 +341,8 @@ class Qwen4Engine:
             stop_token_ids=None,
             parse_thinking=True,
             started_in_thinking=started_in_thinking,
+            parse_tools=bool(tools),
+            tool_schemas=build_tool_schema_map(tools) if tools else None,
         )
 
     def _generate_from_ids(
@@ -347,6 +358,8 @@ class Qwen4Engine:
         stop_token_ids: Sequence[int] | None,
         parse_thinking: bool,
         started_in_thinking: bool,
+        parse_tools: bool = False,
+        tool_schemas: dict[str, dict[str, Any]] | None = None,
     ) -> GenerationResult:
         stops_str = [stop] if isinstance(stop, str) else list(stop or ())
         stops_tok = list(stop_token_ids) if stop_token_ids is not None else list(self.tokenizer.stop_token_ids)
@@ -380,21 +393,57 @@ class Qwen4Engine:
 
         raw_ids = list(raw_ids)
         clean_ids = self._trim_stop_tokens(raw_ids, stop_set)
+        hit_eos = bool(raw_ids and int(raw_ids[-1]) in stop_set)
         reasoning: str | None = None
-        if parse_thinking:
-            ts_id = getattr(self.tokenizer, "think_start_id", None)
-            te_id = getattr(self.tokenizer, "think_end_id", None)
-            r_ids, c_ids, saw_think_tok = split_thinking_ids(
-                clean_ids, ts_id, te_id, started_in_thinking=started_in_thinking
+        tool_calls: list[dict[str, Any]] = []
+        truncated_tool_call = False
+        if parse_thinking or parse_tools:
+            ts_id = getattr(self.tokenizer, "think_start_id", None) if parse_thinking else None
+            te_id = getattr(self.tokenizer, "think_end_id", None) if parse_thinking else None
+            tcs_id = getattr(self.tokenizer, "tool_call_start_id", None) if parse_tools else None
+            tce_id = getattr(self.tokenizer, "tool_call_end_id", None) if parse_tools else None
+            r_ids, c_ids, tb_ids_list, unclosed_ids, saw_think_tok, saw_tool_tok = split_thinking_and_tool_ids(
+                clean_ids,
+                ts_id,
+                te_id,
+                tcs_id,
+                tce_id,
+                parse_thinking=parse_thinking,
+                parse_tools=parse_tools,
+                started_in_thinking=started_in_thinking,
             )
-            if saw_think_tok:
-                r_txt = self.tokenizer.decode(r_ids, skip_special_tokens=True).strip()
-                c_txt = self.tokenizer.decode(c_ids, skip_special_tokens=True).lstrip("\n")
-                reasoning = r_txt or None
-                text = c_txt
+            if parse_thinking and saw_think_tok:
+                reasoning = self.tokenizer.decode(r_ids, skip_special_tokens=True).strip() or None
+                text = self.tokenizer.decode(c_ids, skip_special_tokens=True).lstrip("\n")
+            elif parse_tools and saw_tool_tok:
+                text = self.tokenizer.decode(c_ids, skip_special_tokens=True)
+                if parse_thinking:
+                    reasoning, text = split_thinking(text, started_in_thinking=started_in_thinking)
             else:
                 text = self.tokenizer.decode(clean_ids, skip_special_tokens=True)
-                reasoning, text = split_thinking(text, started_in_thinking=started_in_thinking)
+                if parse_thinking:
+                    reasoning, text = split_thinking(text, started_in_thinking=started_in_thinking)
+
+            if parse_tools:
+                for tb_ids in tb_ids_list:
+                    tb_txt = self.tokenizer.decode(tb_ids, skip_special_tokens=True)
+                    parsed_tc = parse_tool_call_body(tb_txt, tool_schemas)
+                    if parsed_tc is not None:
+                        tool_calls.append(parsed_tc)
+                    elif tb_txt:
+                        text += tb_txt
+                if unclosed_ids:
+                    ut_txt = self.tokenizer.decode(unclosed_ids, skip_special_tokens=True)
+                    parsed_ut = parse_tool_call_body(ut_txt, tool_schemas) if (hit_eos and not hit_stop_str) else None
+                    if parsed_ut is not None:
+                        tool_calls.append(parsed_ut)
+                    else:
+                        text += ut_txt
+                        if len(raw_ids) >= max_tokens and not hit_eos:
+                            truncated_tool_call = True
+                elif not saw_tool_tok:
+                    text, extra_tcs = extract_tool_calls_from_text(text, tool_schemas)
+                    tool_calls.extend(extra_tcs)
         else:
             text = self.tokenizer.decode(clean_ids, skip_special_tokens=True)
 
@@ -403,21 +452,31 @@ class Qwen4Engine:
                 idx = text.find(s)
                 if idx >= 0:
                     text = text[:idx]
+                    tool_calls = []
                     hit_stop_str = True
                 if reasoning:
                     r_idx = reasoning.find(s)
                     if r_idx >= 0:
                         reasoning = reasoning[:r_idx].strip() or None
                         text = ""
+                        tool_calls = []
                         hit_stop_str = True
 
         return GenerationResult(
             text=text,
             reasoning_content=reasoning,
+            tool_calls=tool_calls,
             token_ids=clean_ids,
             prompt_tokens=len(prompt_ids),
             completion_tokens=len(clean_ids),
-            finish_reason=self._finish_reason(raw_ids, max_tokens, stop_set, hit_stop_str),
+            finish_reason=self._finish_reason(
+                raw_ids,
+                max_tokens,
+                stop_set,
+                hit_stop_str,
+                has_tool_calls=bool(tool_calls),
+                truncated_tool_call=truncated_tool_call,
+            ),
             prefill_ms=timing.prefill_ms,
             decode_ms=timing.decode_ms_total,
             prefill_tok_s=timing.prefill_tok_s,
@@ -440,6 +499,8 @@ class Qwen4Engine:
         stop_token_ids: Sequence[int] | None = None,
         parse_thinking: bool = False,
         started_in_thinking: bool = False,
+        parse_tools: bool = False,
+        tool_schemas: dict[str, dict[str, Any]] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream structured token delta dicts live as C++ emits each token."""
         stops_str = [stop] if isinstance(stop, str) else list(stop or ())
@@ -479,11 +540,17 @@ class Qwen4Engine:
         matcher = _RollingStopMatcher(stops_str)
         ts_id = getattr(self.tokenizer, "think_start_id", None) if parse_thinking else None
         te_id = getattr(self.tokenizer, "think_end_id", None) if parse_thinking else None
+        tcs_id = getattr(self.tokenizer, "tool_call_start_id", None) if parse_tools else None
+        tce_id = getattr(self.tokenizer, "tool_call_end_id", None) if parse_tools else None
         in_think = parse_thinking and started_in_thinking
+        in_tool_call = False
         think_buf = ""
         open_buf = ""
+        tool_buf = ""
+        tc_idx = 0
         skip_leading_nl = False
         hit_stop_str = False
+        truncated_tool_call = False
 
         def _emit_stream_text(text_chunk: str, as_reasoning: bool) -> list[dict[str, Any]]:
             nonlocal hit_stop_str, skip_leading_nl
@@ -505,8 +572,23 @@ class Qwen4Engine:
                 return [{"reasoning_content": text_chunk, "content": None, "finish_reason": None}]
             return [{"reasoning_content": None, "content": text_chunk, "finish_reason": None}]
 
+        def _emit_parsed_tool_call(body: str) -> list[dict[str, Any]]:
+            nonlocal tc_idx
+            parsed_tc = parse_tool_call_body(body, tool_schemas)
+            if parsed_tc is not None:
+                ev = {
+                    "reasoning_content": None,
+                    "content": None,
+                    "tool_call": parsed_tc,
+                    "tool_call_index": tc_idx,
+                    "finish_reason": None,
+                }
+                tc_idx += 1
+                return [ev]
+            return _emit_stream_text(body, as_reasoning=False)
+
         def _consume_parsed_text(text_chunk: str) -> list[dict[str, Any]]:
-            nonlocal in_think, think_buf, open_buf, skip_leading_nl
+            nonlocal in_think, in_tool_call, think_buf, open_buf, tool_buf, skip_leading_nl
             events: list[dict[str, Any]] = []
             pending = text_chunk
             while pending:
@@ -528,18 +610,39 @@ class Qwen4Engine:
                             emit = think_buf[:safe]
                             think_buf = think_buf[safe:]
                             events.extend(_emit_stream_text(emit, as_reasoning=True))
+                elif in_tool_call:
+                    tool_buf += pending
+                    pending = ""
+                    end_i = tool_buf.find("</tool_call>")
+                    if end_i >= 0:
+                        tc_part = tool_buf[:end_i]
+                        pending = tool_buf[end_i + len("</tool_call>") :]
+                        tool_buf = ""
+                        in_tool_call = False
+                        skip_leading_nl = True
+                        events.extend(_emit_parsed_tool_call(tc_part))
                 else:
                     open_buf += pending
                     pending = ""
-                    start_i = open_buf.find("<think>")
-                    if start_i >= 0:
-                        c_part = open_buf[:start_i]
-                        pending = open_buf[start_i + len("<think>") :]
+                    start_t = open_buf.find("<think>") if parse_thinking else -1
+                    start_tc = open_buf.find("<tool_call>") if parse_tools else -1
+                    if start_t >= 0 and (start_tc < 0 or start_t < start_tc):
+                        c_part = open_buf[:start_t]
+                        pending = open_buf[start_t + len("<think>") :]
                         open_buf = ""
                         in_think = True
                         events.extend(_emit_stream_text(c_part, as_reasoning=False))
+                    elif start_tc >= 0:
+                        c_part = open_buf[:start_tc]
+                        pending = open_buf[start_tc + len("<tool_call>") :]
+                        open_buf = ""
+                        in_tool_call = True
+                        tool_buf = ""
+                        events.extend(_emit_stream_text(c_part, as_reasoning=False))
                     else:
-                        hold = _partial_tag_suffix(open_buf, "<think>")
+                        hold_t = _partial_tag_suffix(open_buf, "<think>") if parse_thinking else 0
+                        hold_tc = _partial_tag_suffix(open_buf, "<tool_call>") if parse_tools else 0
+                        hold = max(hold_t, hold_tc)
                         safe = len(open_buf) - hold
                         if safe > 0:
                             emit = open_buf[:safe]
@@ -556,26 +659,27 @@ class Qwen4Engine:
                     tid = payload
                     if hit_stop_str or tid in stop_set:
                         continue
-                    # Track <think>/<\/think> at token-ID level so special=true tokens
-                    # stripped by skip_special_tokens=True never trap streaming in reasoning mode!
-                    if parse_thinking and ts_id is not None and tid == ts_id:
+                    # Track <think>/<\/think> and <tool_call>/<\/tool_call> at token-ID level
+                    # so special=true tokens stripped by skip_special_tokens=True still frame output.
+                    if parse_thinking and not in_tool_call and ts_id is not None and tid == ts_id:
                         tail = detok.flush()
                         detok = self.tokenizer.new_stream_detokenizer(skip_special_tokens=True)
                         if tail:
                             for ev in _consume_parsed_text(tail):
                                 yield ev
-                        if open_buf:
-                            for ev in _emit_stream_text(open_buf, as_reasoning=False):
-                                yield ev
-                            open_buf = ""
-                        if matcher and not hit_stop_str:
-                            rem = matcher.flush()
-                            if rem:
-                                yield {"reasoning_content": None, "content": rem, "finish_reason": None}
-                        in_think = True
-                        skip_leading_nl = False
+                        if not in_tool_call:
+                            if open_buf:
+                                for ev in _emit_stream_text(open_buf, as_reasoning=False):
+                                    yield ev
+                                open_buf = ""
+                            if matcher and not hit_stop_str:
+                                rem = matcher.flush()
+                                if rem:
+                                    yield {"reasoning_content": None, "content": rem, "finish_reason": None}
+                            in_think = True
+                            skip_leading_nl = False
                         continue
-                    if parse_thinking and te_id is not None and tid == te_id:
+                    if parse_thinking and not in_tool_call and te_id is not None and tid == te_id:
                         tail = detok.flush()
                         detok = self.tokenizer.new_stream_detokenizer(skip_special_tokens=True)
                         if tail:
@@ -592,10 +696,39 @@ class Qwen4Engine:
                         in_think = False
                         skip_leading_nl = True
                         continue
+                    if parse_tools and not in_think and not in_tool_call and tcs_id is not None and tid == tcs_id:
+                        tail = detok.flush()
+                        detok = self.tokenizer.new_stream_detokenizer(skip_special_tokens=True)
+                        if tail:
+                            for ev in _consume_parsed_text(tail):
+                                yield ev
+                        if not in_think and not in_tool_call:
+                            if open_buf:
+                                for ev in _emit_stream_text(open_buf, as_reasoning=False):
+                                    yield ev
+                                open_buf = ""
+                            if matcher and not hit_stop_str:
+                                rem = matcher.flush()
+                                if rem:
+                                    yield {"reasoning_content": None, "content": rem, "finish_reason": None}
+                            in_tool_call = True
+                            tool_buf = ""
+                        continue
+                    if parse_tools and in_tool_call and tce_id is not None and tid == tce_id:
+                        tail = detok.flush()
+                        detok = self.tokenizer.new_stream_detokenizer(skip_special_tokens=True)
+                        if tail:
+                            tool_buf += tail
+                        for ev in _emit_parsed_tool_call(tool_buf):
+                            yield ev
+                        tool_buf = ""
+                        in_tool_call = False
+                        skip_leading_nl = True
+                        continue
                     delta = detok.push(tid)
                     if not delta:
                         continue
-                    if parse_thinking:
+                    if parse_thinking or parse_tools:
                         for ev in _consume_parsed_text(delta):
                             yield ev
                     else:
@@ -603,15 +736,34 @@ class Qwen4Engine:
                             yield ev
                 elif kind == "done":
                     raw_ids, timing = payload
+                    hit_eos = bool(raw_ids and int(raw_ids[-1]) in stop_set)
                     tail = detok.flush()
                     if tail:
-                        if parse_thinking:
+                        if parse_thinking or parse_tools:
                             for ev in _consume_parsed_text(tail):
                                 yield ev
                         else:
                             for ev in _emit_stream_text(tail, as_reasoning=False):
                                 yield ev
-                    if parse_thinking:
+                    if parse_tools and in_tool_call and tool_buf:
+                        parsed_ut = parse_tool_call_body(tool_buf, tool_schemas) if (hit_eos and not hit_stop_str) else None
+                        if parsed_ut is not None:
+                            yield {
+                                "reasoning_content": None,
+                                "content": None,
+                                "tool_call": parsed_ut,
+                                "tool_call_index": tc_idx,
+                                "finish_reason": None,
+                            }
+                            tc_idx += 1
+                        else:
+                            for ev in _emit_stream_text(tool_buf, as_reasoning=False):
+                                yield ev
+                            if len(raw_ids) >= max_tokens and not hit_eos:
+                                truncated_tool_call = True
+                        tool_buf = ""
+                        in_tool_call = False
+                    if parse_thinking or parse_tools:
                         if think_buf:
                             for ev in _emit_stream_text(think_buf, as_reasoning=True):
                                 yield ev
@@ -633,7 +785,14 @@ class Qwen4Engine:
                     yield {
                         "reasoning_content": None,
                         "content": None,
-                        "finish_reason": self._finish_reason(raw_ids, max_tokens, stop_set, hit_stop_str),
+                        "finish_reason": self._finish_reason(
+                            raw_ids,
+                            max_tokens,
+                            stop_set,
+                            hit_stop_str,
+                            has_tool_calls=(tc_idx > 0),
+                            truncated_tool_call=truncated_tool_call,
+                        ),
                         "usage": {
                             "prompt_tokens": len(pids),
                             "completion_tokens": len(clean_ids),
@@ -712,4 +871,6 @@ class Qwen4Engine:
             stop=stop,
             parse_thinking=True,
             started_in_thinking=started_in_thinking,
+            parse_tools=bool(tools),
+            tool_schemas=build_tool_schema_map(tools) if tools else None,
         )
